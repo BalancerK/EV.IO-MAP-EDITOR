@@ -297,3 +297,9 @@ kbd { font-family: var(--font-mono); font-size: 10px; padding: 0 4px; border: 1p
     .hud-right { display: none; }
     .map-name { width: 100%; order: 3; }
 }
+
+/* Game modes readiness list (Checklist tab): the status dot, then the mode, notes underneath. */
+.issues.modes li { flex-wrap: wrap; align-items: baseline; }
+.issues.modes li::before { align-self: flex-start; }
+.issues.modes li > strong { flex: 1 1 0; min-width: 0; font-weight: 600; }
+.issues.modes .mode-note { flex-basis: 100%; padding-left: 16px; font-size: 12px; opacity: 0.8; }

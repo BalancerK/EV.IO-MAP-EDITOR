@@ -14,6 +14,17 @@ export const COLLISION = {
 
 export const TEAMS = ['neutral', 'team1', 'team2'];
 
+// Collision layers a block can be on (the node's collision group). The game's player/bullet mask
+// is 1, plus 8 while someone is still on a battle royale drop ship, plus 4 while a battle royale
+// game is waiting to start. So: 'world' always collides, 'ship' is the drop ship (gone once
+// everyone has jumped), 'doors' only holds players in before the start (the ship's doors).
+export const LAYERS = { world: 1, ship: 8, doors: 4 };
+export const layerOf = (value) => (value === 8 ? 'ship' : value === 4 ? 'doors' : 'world');
+
+// Nav node tags the game uses: 'Bot Party' marks the drop ship deck (its average is the ship's
+// centre), 'Bot Exits' the ship's doors, 'Ground' ordinary floor.
+export const NAV_TAGS = ['', 'Ground', 'Bot Party', 'Bot Exits'];
+
 export const DEFAULT_MATERIALS = [
     { id: 'mat_concrete', name: 'Concrete', color: '#9aa1a8', roughness: 0.8 },
     { id: 'mat_floor', name: 'Floor', color: '#6b7178', roughness: 0.7 },
@@ -67,6 +78,8 @@ export function newDocument(name = 'Untitled map') {
         weaponSpawns: [],
         teleporters: [],
         navNodes: [],
+        flagStands: [],      // capture the flag: team 1's and team 2's flag
+        bombSites: [],       // search and destroy: where the bomb can be planted
         cameraPaths: [],
         lights: defaultLights(),
         brCircle: null,
@@ -80,7 +93,14 @@ export function normaliseDocument(doc) {
     const out = { ...base, ...doc, version: DOC_VERSION };
     out.environment = { ...defaultEnvironment(), ...(doc.environment || {}) };
     if (!out.base) out.base = null;
-    for (const key of ['materials', 'blocks', 'models', 'playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'cameraPaths', 'lights']) {
+    // Projects saved before flag stands and bomb sites were editable kept them in base (file space).
+    if (!Array.isArray(doc.flagStands) && out.base && Array.isArray(out.base.flagSpawns)) {
+        out.flagStands = out.base.flagSpawns.map((f, i) => ({ id: newId('flag'), position: { x: -f.position.x, y: f.position.y, z: f.position.z }, team: i === 0 ? 'team1' : 'team2' }));
+    }
+    if (!Array.isArray(doc.bombSites) && out.base && Array.isArray(out.base.bombSites)) {
+        out.bombSites = out.base.bombSites.map((b) => ({ id: newId('bomb'), position: { x: -b.position.x, y: b.position.y, z: b.position.z }, radius: b.radius }));
+    }
+    for (const key of ['materials', 'blocks', 'models', 'playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'flagStands', 'bombSites', 'cameraPaths', 'lights']) {
         if (!Array.isArray(out[key])) out[key] = base[key];
     }
     return out;
@@ -101,4 +121,42 @@ export function validate(doc) {
     if (doc.blocks.length && !(doc.models || []).length && doc.blocks.every((b) => b.position.y < -30)) add('error', 'The whole map is below the kill zone (y = -30).');
     if (doc.teleporters.some((t) => !t.destinations?.length)) add('warn', 'A teleporter has no destination (it will do nothing).');
     return issues;
+}
+
+// Which game modes the map is ready for, and what is missing for the others. Rules from the
+// game's own mode code (gameModes in the 1-7-1 client).
+export function modeReadiness(doc) {
+    const spawns = doc.playerSpawns || [];
+    const t1 = spawns.filter((s) => s.team === 'team1').length, t2 = spawns.filter((s) => s.team === 'team2').length;
+    const flags = doc.flagStands || [], bombs = doc.bombSites || [];
+    const nav = doc.navNodes || [];
+    const party = nav.filter((n) => n.layer === 'Bot Party'), exits = nav.filter((n) => n.layer === 'Bot Exits');
+    const blocksOn = (layer) => (doc.blocks || []).some((b) => (b.layer || 'world') === layer && b.collision !== COLLISION.VISUAL)
+        || (doc.models || []).some((m) => m.collide && layerOf(m.collisionLayer ?? 1) === layer);
+    const out = [];
+    const mode = (name, ok, notes) => out.push({ name, ok, notes: notes.filter(Boolean) });
+    const teamNote = t1 && t2 ? null : 'Team spawns (Team 1 and Team 2) are optional: without them teams spawn anywhere.';
+    mode('Deathmatch, Swords, Sniper Shotgun, Survival', spawns.length > 0, [spawns.length ? null : 'Needs player spawns.']);
+    mode('Team Deathmatch, Infection, Last Team Standing', spawns.length > 0, [spawns.length ? null : 'Needs player spawns.', spawns.length ? teamNote : null]);
+    mode('Capture the Flag', flags.some((f) => f.team === 'team1') && flags.some((f) => f.team === 'team2'), [
+        flags.some((f) => f.team === 'team1') ? null : 'Needs Team 1\'s flag stand.',
+        flags.some((f) => f.team === 'team2') ? null : 'Needs Team 2\'s flag stand.',
+        flags.filter((f) => f.team === 'team1').length > 1 || flags.filter((f) => f.team === 'team2').length > 1 ? 'Only the first flag stand of each team is used.' : null,
+    ]);
+    mode('Search and Destroy', bombs.length > 0, [bombs.length ? null : 'Needs at least one bomb site.', bombs.length && !(t1 && t2) ? 'Team spawns keep attackers and defenders apart (Team 2 attacks).' : null]);
+    const shipOk = party.length > 0 && exits.length > 0 && blocksOn('ship');
+    let offShip = 0;
+    if (party.length) {
+        const cy = party.reduce((s, n) => s + n.position.y, 0) / party.length;
+        offShip = spawns.filter((s) => s.position.y < cy - 100).length;
+    }
+    mode('Battle Royale', shipOk && spawns.length > 0, [
+        doc.brCircle ? null : 'No battle royale circle: the zone starts around the spawns.',
+        party.length ? null : 'Needs a drop ship: \'Bot Party\' nav nodes on its deck (Drop ship in Gameplay adds one).',
+        exits.length ? null : 'Needs \'Bot Exits\' nav nodes at the ship\'s doors (bots jump out there).',
+        blocksOn('ship') ? null : 'The ship\'s floor and walls need the Drop ship collision layer (they disappear once everyone has jumped).',
+        blocksOn('doors') ? null : 'No Ship door blocks: players can leave the ship before the game starts.',
+        offShip ? `${offShip} spawn(s) are not on the ship: everyone starts at a spawn, so these players start on the ground.` : null,
+    ]);
+    return out;
 }

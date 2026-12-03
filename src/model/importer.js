@@ -177,6 +177,11 @@ export function importEvmap(m, { key, name = 'Imported map' } = {}) {
         return { id: navIds[i], position: mirror(n.position), links, ...(n.layer ? { layer: n.layer } : {}) };
     });
 
+    // Capture the flag stands: the first is team 1's flag, the second team 2's (the client's order).
+    doc.flagStands = (m.flagSpawns || []).map((f, i) => ({ id: newId('flag'), position: mirror(f.position), team: i === 0 ? 'team1' : 'team2' }));
+    // Search and destroy bomb sites.
+    doc.bombSites = (m.bombSites || []).map((b) => ({ id: newId('bomb'), position: mirror(b.position), radius: b.radius }));
+
     // Camera paths: the editor's paths are start -> end; longer ones become consecutive pairs.
     const pose = (node) => {
         const r = quatToMat3(node.rotation);

@@ -14,7 +14,7 @@
 // as ev.io's own guide recommends: the object count, not the triangle count, is what costs frames.
 
 import { buildBlockTriangles } from './geometry.js';
-import { COLLISION } from './document.js';
+import { COLLISION, LAYERS } from './document.js';
 import { NODE, MESH, LIGHT } from '../evmap/format.js';
 import { docAsset, docBounds } from './assets.js';
 import { modelFileTransform, mat3ToQuat } from './importer.js';
@@ -122,8 +122,9 @@ function buildMeshes(doc, materialIndex) {
         const kind = block.collision || COLLISION.SOLID;
         const mat = kind === COLLISION.INVISIBLE ? -1 : (materialIndex.get(block.materialId) ?? 0);
         const shadows = kind !== COLLISION.INVISIBLE && block.shadows !== false;
-        const key = `${mat}|${kind}|${shadows}`;
-        if (!groups.has(key)) groups.set(key, { mat, kind, shadows, positions: [], normals: [] });
+        const layer = LAYERS[block.layer] || LAYERS.world;   // drop ship / ship doors (battle royale)
+        const key = `${mat}|${kind}|${shadows}|${layer}`;
+        if (!groups.has(key)) groups.set(key, { mat, kind, shadows, layer, positions: [], normals: [] });
         const g = groups.get(key);
         const t = buildBlockTriangles(block);
         for (let i = 0; i < t.positions.length; i++) { g.positions.push(t.positions[i]); g.normals.push(t.normals[i]); }
@@ -161,7 +162,7 @@ function buildMeshes(doc, materialIndex) {
                 children: [],
                 targetObjectIndex: meshIndex,
                 materialIndices: g.kind !== COLLISION.INVISIBLE ? [Math.max(0, g.mat)] : undefined,
-                collisionLayer: 1,
+                collisionLayer: g.layer || 1,
             });
         }
     }
@@ -312,8 +313,10 @@ export function compileDocument(doc) {
             position: mirror(t.position), rotation: 270 - (t.yaw || 0), radius: t.radius || 1.5,
             destinationIndices: (t.destinations || []).map((id) => teleIndex.get(id)).filter((i) => i !== undefined), gameMode: t.gameMode || '',
         })),
-        flagSpawns: doc.base ? doc.base.flagSpawns : [],
-        bombSites: doc.base ? doc.base.bombSites : [],
+        // The client takes the first flag stand as team 1's flag and the second as team 2's.
+        flagSpawns: [...(doc.flagStands || []).filter((f) => f.team !== 'team2'), ...(doc.flagStands || []).filter((f) => f.team === 'team2')]
+            .map((f) => ({ features: 0, position: mirror(f.position) })),
+        bombSites: (doc.bombSites || []).map((b) => ({ position: mirror(b.position), radius: b.radius ?? 1 })),
         battleRoyaleCircle: doc.brCircle ? { ...mirror(doc.brCircle.position), w: doc.brCircle.radius } : undefined,
         cameraFarPlane: env.farPlane || 1000,
     };

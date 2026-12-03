@@ -23,6 +23,17 @@ server (for example `python -m http.server`) and open `index.html`.
 - **Gameplay objects**: free-for-all and team spawns with facing, weapon spawns, teleporters with
   links (placing one right after another pairs them), bot nav nodes (chained as you place them),
   battle royale circle.
+- **Every game mode**: the objects ev.io's modes need, written where the game reads them.
+  - *Capture the Flag*: **Flag 1** / **Flag 2** stands (the first in the file is team 1's flag).
+  - *Search and Destroy*: **Bomb sites** (A, B, ...), with the 16 m plant range drawn around each.
+  - *Battle Royale*: **Drop ship** adds a ship high above the map like the official ones: a deck,
+    walls and roof on the *Drop ship* collision layer (solid until everyone has jumped), door
+    panels on the *Ship doors* layer (solid only before the start), *Bot Party* nav nodes on the
+    deck (their average is the ship's centre), *Bot Exits* at the doors where bots jump out, and
+    spawns on the deck. Any block or map piece can be put on those layers, and any nav node tagged.
+  - The **Checklist** lists which modes the map is ready for and what each one still needs.
+  - Opening an official map brings its flag stands, bomb sites, ship layers and nav tags along,
+    editable.
 - **Open any .evmap**: official maps, community maps or your own exports. Every piece of the map
   becomes something you can select, move, turn, resize, mirror, hide or delete, and its spawns,
   weapon spawns, teleporters, nav nodes, camera paths, lights and sky become editable like the

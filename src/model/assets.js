@@ -85,6 +85,7 @@ export function collisionTriangles(doc) {
     const out = [];
     for (const b of doc.blocks) {
         if (b.collision === COLLISION.VISUAL) continue;
+        if (b.layer === 'doors') continue;   // battle royale ship doors: open once the game is running
         const { positions } = buildBlockTriangles(b);
         for (let i = 0; i < positions.length; i++) out.push(positions[i]);
     }

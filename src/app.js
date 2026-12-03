@@ -2,7 +2,8 @@
 // is the single source of truth; every edit goes through change(), which records undo history,
 // re-renders and autosaves.
 import { Viewport } from './editor/viewport.js';
-import { newDocument, normaliseDocument, newId, validate, COLLISION, TEAMS } from './model/document.js';
+import { newDocument, normaliseDocument, newId, validate, modeReadiness, COLLISION, TEAMS, LAYERS, layerOf, NAV_TAGS } from './model/document.js';
+import { buildDropShip } from './model/dropship.js';
 import { compileDocument, generateCameraPaths } from './model/compile.js';
 import { generateNavNodes, navReport } from './model/navgen.js';
 import { buildBlockTriangles, blocksBounds } from './model/geometry.js';
@@ -39,6 +40,10 @@ const OBJECT_PIECES = [
     { label: 'Camera', type: 'cameraPaths', color: 'var(--camera)', instant: true },
     { label: 'Auto paths', type: 'cameraAuto', color: 'var(--camera)', instant: true, title: 'Generate 6 menu camera paths circling the map' },
     { label: 'BR circle', type: 'brCircle', color: 'var(--teleport)', instant: true },
+    { label: 'Flag 1', type: 'flagStands', team: 'team1', color: '#4f8fff', title: 'Capture the flag: team 1\'s flag stand' },
+    { label: 'Flag 2', type: 'flagStands', team: 'team2', color: '#ff8a3d', title: 'Capture the flag: team 2\'s flag stand' },
+    { label: 'Bomb site', type: 'bombSites', color: '#ff3b8a', title: 'Search and destroy: where attackers plant the bomb' },
+    { label: 'Drop ship', type: 'dropShip', color: 'var(--teleport)', instant: true, title: 'Battle royale: add a drop ship (deck, walls, doors, nav and spawns) high above the map' },
 ];
 const svg = (d) => `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 const ICONS = {
@@ -47,8 +52,10 @@ const ICONS = {
     lock: svg('<rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>'),
     unlock: svg('<rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 4.9-.7"/>'),
 };
-const KIND_LABEL = { models: 'Map piece', block: 'Block', playerSpawns: 'Player spawn', weaponSpawns: 'Weapon spawn', teleporters: 'Teleporter', navNodes: 'Nav node', cameraPaths: 'Camera path', brCircle: 'Battle royale circle' };
-const KIND_COLOR = { models: '#8fa3b5', playerSpawns: 'var(--spawn)', weaponSpawns: 'var(--weapon)', teleporters: 'var(--teleport)', navNodes: 'var(--nav)', cameraPaths: 'var(--camera)', brCircle: 'var(--teleport)' };
+const KIND_LABEL = { models: 'Map piece', block: 'Block', playerSpawns: 'Player spawn', weaponSpawns: 'Weapon spawn', teleporters: 'Teleporter', navNodes: 'Nav node', flagStands: 'Flag stand', bombSites: 'Bomb site', cameraPaths: 'Camera path', brCircle: 'Battle royale circle' };
+const KIND_COLOR = { models: '#8fa3b5', playerSpawns: 'var(--spawn)', weaponSpawns: 'var(--weapon)', teleporters: 'var(--teleport)', navNodes: 'var(--nav)', flagStands: '#4f8fff', bombSites: '#ff3b8a', cameraPaths: 'var(--camera)', brCircle: 'var(--teleport)' };
+const LAYER_OPTIONS = [['world', 'Map (always solid)'], ['ship', 'Drop ship (gone once everyone has jumped)'], ['doors', 'Ship doors (solid only before the start)']];
+const SITE_LETTER = (i) => String.fromCharCode(65 + (i % 26));
 const SHAPE_LABEL = { box: 'Box', ramp: 'Ramp', stairs: 'Stairs', cylinder: 'Cylinder', 'wedge-corner': 'Corner wedge' };
 
 // ------------------------------------------------------------------ state
@@ -191,7 +198,7 @@ function selectAll() {
     const add = (kind, items) => items.forEach((it) => { if (!it.hidden && !it.locked) all.push({ kind, id: it.id }); });
     add('block', state.doc.blocks);
     add('models', state.doc.models || []);
-    for (const k of ['playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes']) add(k, state.doc[k]);
+    for (const k of ['playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'flagStands', 'bombSites']) add(k, state.doc[k]);
     selectMany(all);
 }
 
@@ -289,7 +296,7 @@ function setFlag(flag, value, list = selectedEditable()) {
     if (value) select(null);
 }
 function showAll() {
-    change((doc) => { for (const k of ['blocks', 'models', 'playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'cameraPaths']) for (const it of doc[k] || []) delete it.hidden; });
+    change((doc) => { for (const k of ['blocks', 'models', 'playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'flagStands', 'bombSites', 'cameraPaths']) for (const it of doc[k] || []) delete it.hidden; });
     toast('Everything is visible again');
 }
 function arrangeCard() {
@@ -359,6 +366,14 @@ function placePiece(pos) {
             if (prev && !prev.destinations.length) { prev.destinations.push(t.id); t.destinations.push(prev.id); }
             doc.teleporters.push(t);
             created = { kind: 'teleporters', id: t.id };
+        } else if (p.type === 'flagStands') {
+            const f = { id: newId('flag'), position: pos, team: p.team };
+            doc.flagStands.push(f);
+            created = { kind: 'flagStands', id: f.id };
+        } else if (p.type === 'bombSites') {
+            const b = { id: newId('bomb'), position: pos, radius: 1 };
+            doc.bombSites.push(b);
+            created = { kind: 'bombSites', id: b.id };
         } else if (p.type === 'navNodes') {
             const n = { id: newId('nav'), position: pos, links: [] };
             const prev = state.selection?.kind === 'navNodes' ? doc.navNodes.find((x) => x.id === state.selection.id) : null;
@@ -466,6 +481,8 @@ function addInstantPiece(p) {
         generatePaths();
     } else if (p.type === 'navAuto') {
         openNavDialog();
+    } else if (p.type === 'dropShip') {
+        addDropShip();
     } else if (p.type === 'brCircle') {
         if (state.doc.brCircle) { select({ kind: 'brCircle', id: 'brCircle' }); return; }
         const xs = state.doc.blocks.map((b) => b.position);
@@ -473,6 +490,23 @@ function addInstantPiece(p) {
         change((doc) => { doc.brCircle = { position: { x: round(cx), y: 0, z: round(cz) }, radius: 60 }; });
         select({ kind: 'brCircle', id: 'brCircle' });
     }
+}
+
+// Battle royale: a drop ship above the map (src/model/dropship.js), and a zone circle if none.
+function addDropShip() {
+    const has = state.doc.navNodes.some((n) => n.layer === 'Bot Party');
+    if (has && !confirm('This map already has a drop ship (Bot Party nav nodes). Add another one?')) return;
+    let ship;
+    change((doc) => {
+        ship = buildDropShip(doc);
+        doc.blocks.push(...ship.blocks);
+        doc.navNodes.push(...ship.navNodes);
+        doc.playerSpawns.push(...ship.playerSpawns);
+        if (!doc.brCircle) doc.brCircle = { position: { x: ship.centre.x, y: 0, z: ship.centre.z }, radius: 200 };
+    });
+    selectMany(ship.blocks.map((b) => ({ kind: 'block', id: b.id })));
+    viewport.frameSelection();
+    toast(`Drop ship added at y ${ship.deckY}: ${ship.playerSpawns.length} spawns on its deck · in battle royale everyone starts at a spawn`, 6000);
 }
 
 function setTool(tool, piece = null) {
@@ -509,6 +543,9 @@ function itemName(kind, item, index) {
     if (kind === 'models') return item.name || `Map piece ${index + 1}`;
     if (kind === 'block') return `${SHAPE_LABEL[item.shape] || 'Block'} ${index + 1}`;
     if (kind === 'playerSpawns') return `${item.team === 'team1' ? 'Team 1 spawn' : item.team === 'team2' ? 'Team 2 spawn' : 'Spawn'} ${index + 1}`;
+    if (kind === 'flagStands') return `${item.team === 'team2' ? 'Team 2' : 'Team 1'} flag stand`;
+    if (kind === 'bombSites') return `Bomb site ${SITE_LETTER(index)}`;
+    if (kind === 'navNodes' && item.layer) return `Nav node ${index + 1} (${item.layer})`;
     return `${KIND_LABEL[kind]} ${index + 1}`;
 }
 
@@ -556,6 +593,8 @@ function renderOutliner() {
     doc.weaponSpawns.forEach((s, i) => entry('weaponSpawns', s, i));
     doc.teleporters.forEach((s, i) => entry('teleporters', s, i));
     doc.navNodes.forEach((s, i) => entry('navNodes', s, i));
+    doc.flagStands.forEach((s, i) => entry('flagStands', s, i));
+    doc.bombSites.forEach((s, i) => entry('bombSites', s, i));
     doc.cameraPaths.forEach((s, i) => entry('cameraPaths', s, i));
     if (doc.brCircle) entry('brCircle', { id: 'brCircle' }, 0);
     doc.blocks.forEach((b, i) => entry('block', b, i));
@@ -675,7 +714,8 @@ function renderInspector() {
             root.append(vecField('Scale', roundVec(item.scale), (v) => editSelected((m) => { m.scale = v; }), 0.1));
         }
         root.append(checkField('Drawn', item.render, (v) => editSelected((m) => { m.render = v; })));
-        root.append(checkField('Players collide with it', item.collide, (v) => editSelected((m) => { m.collide = v; if (v && !((m.collisionLayer ?? 1) & 9)) m.collisionLayer = 1; })));
+        root.append(checkField('Players collide with it', item.collide, (v) => editSelected((m) => { m.collide = v; if (v && !((m.collisionLayer ?? 1) & 13)) m.collisionLayer = 1; })));
+        if (item.collide) root.append(selectField('Collision layer', layerOf(item.collisionLayer ?? 1), LAYER_OPTIONS, (v) => editSelected((m) => { m.collisionLayer = LAYERS[v]; })));
         if (item.render) root.append(checkField('Casts shadows', item.shadows, (v) => editSelected((m) => { m.shadows = v; })));
         const asset = docAsset(state.doc);
         const mesh = asset && asset.meshes[item.mesh];
@@ -698,6 +738,7 @@ function renderInspector() {
             [COLLISION.VISUAL, 'Decoration (visible, no collision)'],
             [COLLISION.INVISIBLE, 'Invisible wall (collides, not drawn)'],
         ], (v) => editSelected((b) => { b.collision = v; })));
+        if (item.collision !== COLLISION.VISUAL) root.append(selectField('Collision layer', item.layer || 'world', LAYER_OPTIONS, (v) => editSelected((b) => { if (v === 'world') delete b.layer; else b.layer = v; })));
         if (item.collision !== COLLISION.INVISIBLE) root.append(checkField('Casts and receives shadows', item.shadows !== false, (v) => editSelected((b) => { b.shadows = v; })));
         const tris = buildBlockTriangles(item).positions.length / 9;
         root.append(el('p', { class: 'empty' }, `${tris} triangles`));
@@ -719,6 +760,8 @@ function renderInspector() {
         root.append(vecField('Position', item.position, (v) => editSelected((s) => { s.position = v; })));
         root.append(linkEditor('Connected to', item.links || [], state.doc.navNodes.filter((n) => n.id !== item.id), 'navNodes',
             (ids) => editSelected((s) => { s.links = ids; })));
+        root.append(selectField('Tag', item.layer || '', NAV_TAGS.map((t) => [t, t || 'None']), (v) => editSelected((s) => { if (v) s.layer = v; else delete s.layer; })));
+        root.append(el('p', { class: 'empty' }, 'Battle royale: Bot Party marks the drop ship deck (the ship centre is their average), Bot Exits its doors, where bots jump out.'));
         root.append(el('p', { class: 'empty' }, 'Links work both ways in game. With “Link new nav nodes” on, each node you place connects to the selected one.'));
     } else if (kind === 'cameraPaths') {
         const part = state.selection.part;
@@ -738,6 +781,14 @@ function renderInspector() {
         const total = state.doc.cameraPaths.reduce((s, c) => s + (c.seconds || 25), 0);
         root.append(el('p', { class: 'empty' }, `The menu camera plays each path in turn before a match (${state.doc.cameraPaths.length} paths, ${total} s loop). Most maps have about six. Frame shot: right-drag to look, WASD to move, Q/E down/up, Shift faster, scroll for speed, Enter to save.`));
         root.append(el('button', { type: 'button', onclick: generatePaths }, 'Generate 6 paths around the map'));
+    } else if (kind === 'flagStands') {
+        root.append(vecField('Position', item.position, (v) => editSelected((s) => { s.position = v; })));
+        root.append(selectField('Team', item.team || 'team1', [['team1', 'Team 1'], ['team2', 'Team 2']], (v) => editSelected((s) => { s.team = v; })));
+        root.append(el('p', { class: 'empty' }, 'Capture the flag: each team\'s flag starts here, and a team scores by bringing the enemy flag to its own stand. One stand per team.'));
+    } else if (kind === 'bombSites') {
+        root.append(vecField('Position', item.position, (v) => editSelected((s) => { s.position = v; })));
+        root.append(numberField('Marker radius (m)', item.radius ?? 1, (v) => editSelected((s) => { s.radius = Math.max(0.5, v); }), { step: 0.5, min: 0.5 }));
+        root.append(el('p', { class: 'empty' }, 'Search and destroy: attackers plant the bomb within 16 m of a site (the game\'s own distance; the radius is only the marker).'));
     } else if (kind === 'brCircle') {
         root.append(vecField('Centre', item.position, (v) => editSelected((c) => { c.position = v; })));
         root.append(numberField('Radius (m)', item.radius, (v) => editSelected((c) => { c.radius = Math.max(5, v); }), { step: 5, min: 5 }));
@@ -850,6 +901,13 @@ function renderChecklist() {
     if (!issues.length) ul.append(el('li', { class: 'ok' }, 'Everything on ev.io’s submission checklist is covered.'));
     for (const i of issues) ul.append(el('li', { class: i.level }, i.text));
     root.append(ul);
+    // Which game modes the map is ready for.
+    const modes = el('ul', { class: 'issues modes' });
+    for (const m of modeReadiness(state.doc)) {
+        modes.append(el('li', { class: m.ok ? (m.notes.length ? 'warn' : 'ok') : 'error' },
+            el('strong', {}, `${m.ok ? '✓' : '✗'} ${m.name}`), ...m.notes.map((n) => el('div', { class: 'mode-note' }, n))));
+    }
+    root.append(el('h3', {}, 'Game modes'), modes);
     const asset = docAsset(state.doc);
     const modelTris = asset ? (state.doc.models || []).reduce((s, m) => s + (asset.meshes[m.mesh]?.submeshes.reduce((t, sm) => t + sm.indexBuffer.length / 3, 0) || 0), 0) : 0;
     const tris = modelTris + state.doc.blocks.reduce((s, b) => s + buildBlockTriangles(b).positions.length / 9, 0);

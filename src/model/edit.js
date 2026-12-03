@@ -3,10 +3,10 @@
 import { rotationMatrix } from './geometry.js';
 import { newId } from './document.js';
 
-export const LIST_KINDS = ['blocks', 'models', 'playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'cameraPaths'];
+export const LIST_KINDS = ['blocks', 'models', 'playerSpawns', 'weaponSpawns', 'teleporters', 'navNodes', 'flagStands', 'bombSites', 'cameraPaths'];
 export const kindToList = (kind) => (kind === 'block' ? 'blocks' : kind);
 export const listToKind = (list) => (list === 'blocks' ? 'block' : list);
-const ID_PREFIX = { blocks: 'blk', models: 'mdl', playerSpawns: 'spawn', weaponSpawns: 'wpn', teleporters: 'tp', navNodes: 'nav', cameraPaths: 'cam' };
+const ID_PREFIX = { blocks: 'blk', models: 'mdl', playerSpawns: 'spawn', weaponSpawns: 'wpn', teleporters: 'tp', navNodes: 'nav', flagStands: 'flag', bombSites: 'bomb', cameraPaths: 'cam' };
 const r3 = (v) => Math.round(v * 1000) / 1000;
 const wrap360 = (a) => r3(((a % 360) + 360) % 360);
 
@@ -127,7 +127,7 @@ export function mirror(groups, axis, plane, { swapTeams = false } = {}) {
         } else if ('yaw' in it) {
             it.yaw = flipYaw(it.yaw);
         }
-        if (swapTeams && list === 'playerSpawns') {
+        if (swapTeams && (list === 'playerSpawns' || list === 'flagStands')) {
             if (it.team === 'team1') it.team = 'team2'; else if (it.team === 'team2') it.team = 'team1';
         }
     }

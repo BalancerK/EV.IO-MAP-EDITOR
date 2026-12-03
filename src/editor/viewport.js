@@ -17,7 +17,7 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-const COLORS = { spawn: 0x4fd47a, team1: 0x4f8fff, team2: 0xff8a3d, weapon: 0xb07cff, teleport: 0xff5d5d, nav: 0xffd84a, camera: 0x4cc9f0, select: 0xf0a830, br: 0xff5d5d, kill: 0xff3b30 };
+const COLORS = { spawn: 0x4fd47a, team1: 0x4f8fff, team2: 0xff8a3d, weapon: 0xb07cff, teleport: 0xff5d5d, nav: 0xffd84a, navParty: 0x4cc9f0, navExit: 0xff5d5d, camera: 0x4cc9f0, select: 0xf0a830, br: 0xff5d5d, kill: 0xff3b30, bomb: 0xff3b8a };
 const KILL_Y = -30;
 const deg = THREE.MathUtils.degToRad;
 const rad = THREE.MathUtils.radToDeg;
@@ -427,7 +427,9 @@ export class Viewport {
         for (const s of doc.playerSpawns) add('playerSpawns', s, markerSpawn(s));
         for (const w of doc.weaponSpawns) add('weaponSpawns', w, markerSphere(w.position, COLORS.weapon, 0.45));
         for (const t of doc.teleporters) add('teleporters', t, markerTeleporter(t));
-        for (const n of doc.navNodes) add('navNodes', n, markerSphere(n.position, COLORS.nav, 0.35));
+        for (const n of doc.navNodes) add('navNodes', n, markerSphere(n.position, n.layer === 'Bot Party' ? COLORS.navParty : n.layer === 'Bot Exits' ? COLORS.navExit : COLORS.nav, 0.35));
+        for (const f of doc.flagStands || []) add('flagStands', f, markerFlag(f));
+        for (const b of doc.bombSites || []) add('bombSites', b, markerBombSite(b));
         for (const c of doc.cameraPaths) add('cameraPaths', c, markerCameraPath(c));
         if (doc.brCircle) add('brCircle', { id: 'brCircle', ...doc.brCircle }, markerCircle(doc.brCircle));
 
@@ -1271,6 +1273,37 @@ function markerCameraPath(c) {
     g.add(startCam, endCam);
     const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(c.start.position.x, c.start.position.y, c.start.position.z), new THREE.Vector3(c.end.position.x, c.end.position.y, c.end.position.z)]), new THREE.LineBasicMaterial({ color: COLORS.camera }));
     g.add(line);
+    return g;
+}
+
+function markerFlag(f) {
+    const color = f.team === 'team2' ? COLORS.team2 : COLORS.team1;
+    const g = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 3, 8), new THREE.MeshLambertMaterial({ color: 0xdddddd }));
+    pole.position.y = 1.5;
+    const cloth = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.8, 0.05), new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.4 }));
+    cloth.position.set(0.6, 2.5, 0);
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.0, 0.15, 24), new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.25 }));
+    base.position.y = 0.08;
+    g.add(pole, cloth, base);
+    g.position.set(f.position.x, f.position.y, f.position.z);
+    return g;
+}
+
+function markerBombSite(b) {
+    const g = new THREE.Group();
+    const r = Math.max(0.5, b.radius ?? 1);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.1, 8, 40), new THREE.MeshBasicMaterial({ color: COLORS.bomb }));
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 0.06;
+    // The plant range (16 m, the game's BOMB_PLANT_DISTANCE), faint.
+    const pts = [];
+    for (let i = 0; i <= 64; i++) { const a = (i / 64) * Math.PI * 2; pts.push(new THREE.Vector3(Math.cos(a) * 16, 0.05, Math.sin(a) * 16)); }
+    const range = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: COLORS.bomb, transparent: true, opacity: 0.35 }));
+    const core = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.5, 0.5), new THREE.MeshLambertMaterial({ color: COLORS.bomb, emissive: COLORS.bomb, emissiveIntensity: 0.4 }));
+    core.position.y = 0.3;
+    g.add(ring, range, core);
+    g.position.set(b.position.x, b.position.y, b.position.z);
     return g;
 }
 
