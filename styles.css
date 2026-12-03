@@ -303,3 +303,59 @@ kbd { font-family: var(--font-mono); font-size: 10px; padding: 0 4px; border: 1p
 .issues.modes li::before { align-self: flex-start; }
 .issues.modes li > strong { flex: 1 1 0; min-width: 0; font-weight: 600; }
 .issues.modes .mode-note { flex-basis: 100%; padding-left: 16px; font-size: 12px; opacity: 0.8; }
+
+/* View toolbar (top right of the 3D view) and the "moving around" help card. */
+.view-tools {
+    position: absolute; top: 10px; right: 10px;
+    display: flex; gap: 4px; padding: 4px;
+    background: rgba(15, 20, 25, 0.82);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+}
+.view-tools button { padding: 4px 10px; font-size: 12px; }
+.view-tools .help-btn { width: 28px; padding: 4px 0; font-weight: 700; }
+.view-tools .help-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+.nav-help {
+    position: absolute; top: 52px; right: 10px; width: 330px; max-width: calc(100% - 20px);
+    padding: 12px 14px;
+    background: rgba(15, 20, 25, 0.94);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+    font-size: 12px;
+}
+.nav-help[hidden] { display: none; }
+.nav-help-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.nav-help-head button { padding: 0 8px; }
+.nav-help dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 0; }
+.nav-help dt { color: var(--text-dim); }
+.nav-help dd { margin: 0; }
+.nav-help kbd {
+    display: inline-block; min-width: 18px; padding: 0 4px; margin: 0 1px;
+    border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
+    font: 11px/16px var(--font-mono, monospace); text-align: center; background: var(--panel-2);
+}
+/* While the camera-shot banner is up it owns the top of the view. */
+.viewport-wrap:has(.frame-banner:not([hidden])) .view-tools,
+.viewport-wrap:has(.walk-hud:not([hidden])) .view-tools,
+.viewport-wrap:has(.frame-banner:not([hidden])) .nav-help,
+.viewport-wrap:has(.walk-hud:not([hidden])) .nav-help { display: none; }
+
+/* Scene search. */
+.scene-search {
+    width: 100%; margin: 0 0 6px; padding: 5px 8px;
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
+    font-size: 12px;
+}
+.outliner li.empty-row { color: var(--text-dim); cursor: default; }
+
+/* Foldable sidebar sections (Blocks, Gameplay). */
+.group h2 .fold-toggle {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit;
+}
+.group h2 .fold-toggle:hover { color: var(--text); }
+.group h2 .fold-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.group h2 .fold-toggle .caret { width: 10px; text-align: center; }
+.group.folded > :not(h2) { display: none; }
+.group.folded { padding-bottom: 10px; }

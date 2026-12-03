@@ -518,7 +518,7 @@ function setTool(tool, piece = null) {
     $('#hud-mode').textContent = tool === 'place' ? `Place · ${piece?.label || ''}` : 'Select';
     $('#hud-hint').textContent = tool === 'place'
         ? 'Left-click a surface to place · Esc to stop placing · Right-drag to orbit'
-        : 'Left-click to select · W move · E rotate · R resize · Right-drag to orbit · Middle-drag to pan';
+        : 'Left-click to select · W move · E rotate · R resize · Right-drag to look (hold + WASD to fly) · Double-click to go there · ? for help';
 }
 
 // ------------------------------------------------------------------ rendering panels
@@ -589,26 +589,31 @@ function renderOutliner() {
         });
         ul.appendChild(li);
     };
-    doc.playerSpawns.forEach((s, i) => entry('playerSpawns', s, i));
-    doc.weaponSpawns.forEach((s, i) => entry('weaponSpawns', s, i));
-    doc.teleporters.forEach((s, i) => entry('teleporters', s, i));
-    doc.navNodes.forEach((s, i) => entry('navNodes', s, i));
-    doc.flagStands.forEach((s, i) => entry('flagStands', s, i));
-    doc.bombSites.forEach((s, i) => entry('bombSites', s, i));
-    doc.cameraPaths.forEach((s, i) => entry('cameraPaths', s, i));
-    if (doc.brCircle) entry('brCircle', { id: 'brCircle' }, 0);
-    doc.blocks.forEach((b, i) => entry('block', b, i));
-    // An opened map's own pieces, folded away by default (official maps have up to ~1,000).
-    const models = doc.models || [];
-    if (models.length) {
-        const open = state.piecesOpen || models.length <= 40;
-        const head = el('li', { class: 'group-head', title: 'Pieces of the opened map: click to show or hide the list' },
-            el('span', { class: 'caret' }, open ? '▾' : '▸'), el('span', { class: 'name' }, `Map pieces (${models.length})`));
-        head.addEventListener('click', () => { state.piecesOpen = !open; renderOutliner(); });
+    // One folding group per kind, with a count; "Find in scene" filters by name and opens the
+    // groups that match. Big groups (nav nodes, an opened map's pieces) start folded.
+    const query = ($('#scene-search')?.value || '').trim().toLowerCase();
+    const groups = [
+        ['playerSpawns', 'Spawns', doc.playerSpawns], ['weaponSpawns', 'Weapon spawns', doc.weaponSpawns],
+        ['teleporters', 'Teleporters', doc.teleporters], ['flagStands', 'Flag stands', doc.flagStands],
+        ['bombSites', 'Bomb sites', doc.bombSites], ['brCircle', 'Battle royale circle', doc.brCircle ? [{ id: 'brCircle' }] : []],
+        ['navNodes', 'Nav nodes', doc.navNodes], ['cameraPaths', 'Camera paths', doc.cameraPaths],
+        ['block', 'Blocks', doc.blocks], ['models', 'Map pieces', doc.models || []],
+    ];
+    state.groupsOpen ||= {};
+    for (const [kind, label, items] of groups) {
+        if (!items.length) continue;
+        const rows = items.map((it, i) => [it, i]).filter(([it, i]) => !query || itemName(kind, it, i).toLowerCase().includes(query));
+        if (query && !rows.length) continue;
+        const hasSel = state.selected.some((s) => s.kind === kind);
+        const open = query ? true : (state.groupsOpen[kind] ?? (hasSel || items.length <= (kind === 'models' ? 40 : 30)));
+        const head = el('li', { class: 'group-head', title: open ? 'Click to fold' : 'Click to show' },
+            el('span', { class: 'caret' }, open ? '▾' : '▸'), el('span', { class: 'name' }, `${label} (${query ? rows.length + ' of ' : ''}${items.length})`));
+        head.addEventListener('click', () => { state.groupsOpen[kind] = !open; renderOutliner(); });
         ul.appendChild(head);
-        if (open) models.forEach((m, i) => entry('models', m, i));
-        else total += models.length;
+        if (open) rows.forEach(([it, i]) => entry(kind, it, i));
+        else total += items.length;
     }
+    if (query && !ul.children.length) ul.append(el('li', { class: 'empty-row' }, 'Nothing matches.'));
     $('#scene-count').textContent = total;
 }
 
@@ -693,11 +698,16 @@ function renderInspector() {
                 el('dt', {}, 'Duplicate'), el('dd', {}, 'Ctrl+D'),
                 el('dt', {}, 'Turn 90°'), el('dd', {}, '[ / ]'),
                 el('dt', {}, 'Hide / show all'), el('dd', {}, 'H / Shift+H'),
+                el('dt', {}, 'Look around'), el('dd', {}, 'Right-drag'),
+                el('dt', {}, 'Fly'), el('dd', {}, 'Right mouse + WASD, Q/E'),
+                el('dt', {}, 'Go to a spot'), el('dd', {}, 'Double-click'),
+                el('dt', {}, 'Views'), el('dd', {}, '1-4 / Home'),
                 el('dt', {}, 'Move the view'), el('dd', {}, 'Arrows, Space up, Shift down'),
                 el('dt', {}, 'Delete'), el('dd', {}, 'Del'),
                 el('dt', {}, 'Frame selection'), el('dd', {}, 'F'),
                 el('dt', {}, 'Walk test'), el('dd', {}, 'P'),
-                el('dt', {}, 'Undo / redo'), el('dd', {}, 'Ctrl+Z / Ctrl+Y'))));
+                el('dt', {}, 'Undo / redo'), el('dd', {}, 'Ctrl+Z / Ctrl+Y'),
+                el('dt', {}, 'All controls'), el('dd', {}, '?'))));
         return;
     }
     const kind = state.selection.kind;
@@ -1238,6 +1248,12 @@ function bindUi() {
         else if (k === 'e') setGizmo('rotate');
         else if (k === 'r') setGizmo('scale');
         else if (k === 'f') viewport.frameSelection();
+        else if (k === 'home') { e.preventDefault(); viewWholeMap(); }
+        else if (k === '1') viewport.setView('top');
+        else if (k === '2') viewport.setView('front');
+        else if (k === '3') viewport.setView('side');
+        else if (k === '4') viewport.setView('angle');
+        else if (e.key === '?') toggleNavHelp();
         else if (k === 'p') startWalkTest();
         else if (e.key === '[') rotateSelection(90);
         else if (e.key === ']') rotateSelection(-90);
@@ -1252,6 +1268,58 @@ function bindUi() {
         }
     });
 }
+function viewWholeMap() {
+    const box = docBounds(state.doc);
+    if (box) viewport.setView('angle', box); else viewport.setView('angle');
+}
+function toggleNavHelp(show) {
+    const card = $('#nav-help');
+    const open = show ?? card.hidden;
+    card.hidden = !open;
+    $('#btn-nav-help').setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+// Blocks and Gameplay fold away (click the heading) to give the Scene list room; remembered.
+function bindFoldingSections() {
+    const KEY = 'evio-map-editor:folded';
+    let folded = {};
+    try { folded = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { folded = {}; }
+    document.querySelectorAll('section[data-fold]').forEach((sec) => {
+        const name = sec.dataset.fold;
+        const h2 = sec.querySelector('h2');
+        const btn = el('button', { type: 'button', class: 'fold-toggle', 'aria-expanded': 'true' },
+            el('span', { class: 'caret', 'aria-hidden': 'true' }, '▾'), h2.textContent);
+        h2.textContent = '';
+        h2.append(btn);
+        const apply = () => {
+            const shut = !!folded[name];
+            sec.classList.toggle('folded', shut);
+            btn.setAttribute('aria-expanded', shut ? 'false' : 'true');
+            btn.querySelector('.caret').textContent = shut ? '▸' : '▾';
+            btn.title = shut ? 'Show' : 'Fold away';
+        };
+        btn.addEventListener('click', () => {
+            folded[name] = !folded[name];
+            try { localStorage.setItem(KEY, JSON.stringify(folded)); } catch (e) { /* storage blocked */ }
+            apply();
+        });
+        apply();
+    });
+}
+
+function bindViewTools() {
+    document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => {
+        if (b.dataset.view === 'all') viewWholeMap(); else viewport.setView(b.dataset.view);
+    }));
+    $('#btn-nav-help').addEventListener('click', () => toggleNavHelp());
+    $('#nav-help-close').addEventListener('click', () => toggleNavHelp(false));
+    $('#scene-search').addEventListener('input', () => renderOutliner());
+    $('#scene-search').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ''; renderOutliner(); e.target.blur(); } });
+    // First visit: show how to move around once.
+    try {
+        if (!localStorage.getItem('evio-map-editor:nav-help-seen')) { toggleNavHelp(true); localStorage.setItem('evio-map-editor:nav-help-seen', '1'); }
+    } catch (e) { /* storage blocked */ }
+}
+
 function setGizmo(mode) {
     document.querySelectorAll('[data-gizmo]').forEach((b) => b.classList.toggle('active', b.dataset.gizmo === mode));
     viewport.setGizmoMode(mode);
@@ -1262,5 +1330,7 @@ window.__mapEditor = { state, viewport };
 
 buildPalettes();
 bindUi();
+bindViewTools();
+bindFoldingSections();
 setTool('select');
 refresh();

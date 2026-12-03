@@ -83,12 +83,12 @@
                 </label>
             </section>
 
-            <section class="group">
+            <section class="group" data-fold="blocks">
                 <h2>Blocks</h2>
                 <div class="palette" id="palette-blocks"></div>
             </section>
 
-            <section class="group">
+            <section class="group" data-fold="gameplay">
                 <h2>Gameplay</h2>
                 <div class="palette" id="palette-objects"></div>
                 <label class="check"><input id="chain-nav" type="checkbox" checked> Link new nav nodes to the selected one</label>
@@ -96,6 +96,7 @@
 
             <section class="group grow">
                 <h2>Scene <span id="scene-count" class="count"></span></h2>
+                <input id="scene-search" class="scene-search" type="search" placeholder="Find in scene…" aria-label="Find in scene" autocomplete="off">
                 <ul id="outliner" class="outliner" aria-label="Scene objects"></ul>
             </section>
         </aside>
@@ -104,7 +105,28 @@
             <div id="viewport" class="viewport" tabindex="0" aria-label="3D view"></div>
             <div class="hud">
                 <span id="hud-mode">Select</span>
-                <span id="hud-hint">Left-click to select · Right-drag to orbit · Middle-drag to pan · Scroll to zoom</span>
+                <span id="hud-hint">Left-click to select · Right-drag to look around (hold it + WASD to fly) · Middle-drag to pan · Scroll to zoom · Double-click to go there</span>
+            </div>
+            <div class="view-tools" role="toolbar" aria-label="View">
+                <button type="button" data-view="top" title="Look straight down (1)">Top</button>
+                <button type="button" data-view="front" title="Look from the front (2)">Front</button>
+                <button type="button" data-view="side" title="Look from the side (3)">Side</button>
+                <button type="button" data-view="angle" title="Look at an angle (4)">3D</button>
+                <button type="button" data-view="all" title="Show the whole map (Home)">Whole map</button>
+                <button type="button" id="btn-nav-help" class="help-btn" title="How to move around (?)" aria-expanded="false">?</button>
+            </div>
+            <div id="nav-help" class="nav-help" hidden>
+                <div class="nav-help-head"><strong>Moving around</strong><button type="button" id="nav-help-close" aria-label="Close">×</button></div>
+                <dl>
+                    <dt>Look around</dt><dd>Right-drag (turns around what is under the mouse)</dd>
+                    <dt>Fly</dt><dd>Hold right mouse + <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>, <kbd>Q</kbd>/<kbd>E</kbd> down/up, <kbd>Shift</kbd> faster</dd>
+                    <dt>Zoom</dt><dd>Scroll (towards the mouse)</dd>
+                    <dt>Pan</dt><dd>Middle-drag, or arrow keys; <kbd>Space</kbd> up, <kbd>Shift</kbd> down</dd>
+                    <dt>Go there</dt><dd>Double-click any spot (a piece there gets selected too)</dd>
+                    <dt>Frame selection</dt><dd><kbd>F</kbd>, or click it in the Scene list</dd>
+                    <dt>Views</dt><dd><kbd>1</kbd> top · <kbd>2</kbd> front · <kbd>3</kbd> side · <kbd>4</kbd> 3D · <kbd>Home</kbd> whole map</dd>
+                    <dt>Find a piece</dt><dd>Type in “Find in scene” above the Scene list</dd>
+                </dl>
             </div>
             <div class="hud-right"><span id="hud-coords" class="mono">x —  y —  z —</span></div>
             <div id="walk-hud" class="walk-hud" hidden>

@@ -111,6 +111,10 @@ export class Viewport {
         this.orbit.dampingFactor = 0.12;
         this.orbit.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
         this.orbit.screenSpacePanning = true;
+        // Scroll zooms towards whatever is under the mouse, not the middle of the screen.
+        this.orbit.zoomToCursor = true;
+        this.orbit.minDistance = 0.5;
+        this.orbit.maxDistance = 1800;
 
         this.gizmo = new TransformControls(this.camera, renderer.domElement);
         this.gizmo.setTranslationSnap(this.grid);
@@ -201,7 +205,7 @@ export class Viewport {
         if (this.walk) this.stepWalk(dt);
         else if (this.framing) this.stepFraming(dt);
         else if (this.flyover) this.stepFlyover();
-        else this.orbit.update();
+        else { this.stepCamAnim(); this.orbit.update(); }
         if (!this.framing && !this.flyover && !this.walk) this.stepArrowKeys(dt);
         if (this.selectionBox.visible && this.selectedObject3D()) this.selectionBox.update();
         for (const b of this.extraBoxes) if (b.visible && b.userData.obj) b.update();
@@ -646,6 +650,81 @@ export class Viewport {
         });
         el.addEventListener('pointerleave', () => { this.ghost.visible = false; });
         el.addEventListener('contextmenu', (e) => e.preventDefault());
+
+        // Right-drag orbits around what is under the mouse: move the orbit point to that depth
+        // along the current view line, so the view does not jump. While the right button is held,
+        // WASD / Q E fly the camera (see bindArrowKeys).
+        el.addEventListener('pointerdown', (e) => {
+            if (e.button !== 2 || this.framing || this.walk || this.flyover) return;
+            this.rightHeld = true;
+            this.camAnim = null;
+            this.updatePointer(e);
+            const hit = this.surfaceHit();
+            if (hit) {
+                const d = this.camera.position.distanceTo(hit.point);
+                const fwd = new THREE.Vector3();
+                this.camera.getWorldDirection(fwd);
+                if (d > 0.5 && d < 1500) this.orbit.target.copy(this.camera.position).addScaledVector(fwd, d);
+            }
+        }, true);
+        const endRight = () => { if (!this.rightHeld) return; this.rightHeld = false; for (const k of ['f', 'b', 'l', 'r', 'u', 'd']) this.navKeys.delete(k); };
+        window.addEventListener('pointerup', (e) => { if (e.button === 2) endRight(); });
+        window.addEventListener('blur', endRight);
+
+        // Double-click: fly to the spot under the mouse (and select the piece there, if any).
+        el.addEventListener('dblclick', (e) => {
+            if (this.framing || this.walk || this.flyover) return;
+            this.updatePointer(e);
+            const targets = [...this.objectRoot.children.filter((o) => o.userData.kind !== 'decor'), ...this.contentRoot.children];
+            const hits = this.raycaster.intersectObjects(targets, true);
+            const obj = hits.find((h) => h.object.userData && h.object.userData.id && !h.object.userData.locked && visibleChain(h.object));
+            if (obj && this.tool === 'select') {
+                const u = obj.object.userData;
+                this.cb.onSelect(u.part ? { kind: u.kind, id: u.id, part: u.part } : { kind: u.kind, id: u.id }, { additive: false });
+            }
+            const point = obj ? obj.point : (this.surfaceHit() || {}).point;
+            if (point) this.flyTo(point);
+        });
+    }
+
+    // ------------------------------------------------------------------ smooth camera moves
+    /** Glide the camera and its orbit point to a new pose over ms milliseconds. */
+    animateTo(position, target, ms = 380) {
+        this.camAnim = {
+            p0: this.camera.position.clone(), t0: this.orbit.target.clone(),
+            p1: position.clone(), t1: target.clone(), start: performance.now(), ms,
+        };
+    }
+    stepCamAnim() {
+        const a = this.camAnim;
+        if (!a) return;
+        const k = Math.min(1, (performance.now() - a.start) / a.ms);
+        const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;   // ease in-out
+        this.camera.position.lerpVectors(a.p0, a.p1, e);
+        this.orbit.target.lerpVectors(a.t0, a.t1, e);
+        if (k >= 1) this.camAnim = null;
+    }
+    /** Fly towards a point, keeping the view direction, ending a comfortable distance away. */
+    flyTo(point) {
+        const dir = this.camera.position.clone().sub(this.orbit.target);
+        if (dir.lengthSq() < 1e-6) dir.set(1, 1, 1);
+        const dist = Math.min(Math.max(8, dir.length()), 30);
+        this.animateTo(point.clone().addScaledVector(dir.normalize(), dist), point);
+    }
+    /** Look at the orbit point from above, the front (-z), the side (+x) or at an angle. */
+    setView(name, box) {
+        const t = this.orbit.target.clone();
+        let dist = this.camera.position.distanceTo(t);
+        if (box) {
+            t.set((box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2);
+            dist = Math.max(15, Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) * 0.75);
+        }
+        const dirs = {
+            top: new THREE.Vector3(0, 1, 0.0001), front: new THREE.Vector3(0, 0.25, 1), side: new THREE.Vector3(1, 0.25, 0),
+            angle: new THREE.Vector3(0.6, 0.55, 0.6),
+        };
+        const d = (dirs[name] || dirs.angle).clone().normalize();
+        this.animateTo(t.clone().addScaledVector(d, dist), t);
     }
     updatePointer(e) {
         const r = this.renderer.domElement.getBoundingClientRect();
@@ -702,8 +781,13 @@ export class Viewport {
         const keys = { arrowup: 'f', arrowdown: 'b', arrowleft: 'l', arrowright: 'r', pageup: 'u', pagedown: 'd', ' ': 'space' };
         const typing = () => /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName);
         let shiftFrom = null;
+        const flyKeys = { w: 'f', s: 'b', a: 'l', d: 'r', e: 'u', q: 'd' };
         window.addEventListener('keydown', (e) => {
             if (typing() || e.ctrlKey || e.metaKey || e.altKey) return;
+            // Holding the right mouse button: WASD flies, Q/E go down/up (and the editor's own
+            // W/E/R/... shortcuts wait).
+            const fk = this.rightHeld && !this.framing && !this.walk ? flyKeys[e.key.toLowerCase()] : null;
+            if (fk) { this.navKeys.add(fk); e.preventDefault(); e.stopImmediatePropagation(); return; }
             const k = keys[e.key.toLowerCase()];
             if (k) { this.navKeys.add(k); e.preventDefault(); }
             if (e.key === 'Shift' && !e.repeat && !this.navKeys.has('shift') && !this.navKeys.has('shiftHeld')) {
@@ -712,6 +796,8 @@ export class Viewport {
             }
         });
         window.addEventListener('keyup', (e) => {
+            const fk = flyKeys[e.key.toLowerCase()];
+            if (fk && this.rightHeld) this.navKeys.delete(fk);
             const k = keys[e.key.toLowerCase()];
             if (k) this.navKeys.delete(k);
             // Space on a focused button would press it: the view owns Space.
@@ -732,23 +818,27 @@ export class Viewport {
     }
     stepArrowKeys(dt) {
         const k = this.navKeys;
-        if (!k.size || (k.size === 1 && k.has('shiftHeld'))) return;
+        if (!k.size || (k.size === 1 && k.has('shiftHeld')) || (this.rightHeld && [...k].every((x) => x === 'shift' || x === 'shiftHeld'))) return;
         const fwd = new THREE.Vector3();
         this.camera.getWorldDirection(fwd);
+        const look = fwd.clone();   // flying (right button held) follows where you look, up and down too
         fwd.y = 0;
         if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
         fwd.normalize();
         const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+        if (this.rightHeld) fwd.copy(look.normalize());
         const move = new THREE.Vector3();
         if (k.has('f')) move.add(fwd);
         if (k.has('b')) move.sub(fwd);
         if (k.has('r')) move.add(right);
         if (k.has('l')) move.sub(right);
         if (k.has('u') || k.has('space')) move.y += 1;
-        if (k.has('d') || k.has('shift')) move.y -= 1;
+        if (k.has('d') || (k.has('shift') && !this.rightHeld)) move.y -= 1;   // flying: Shift is "faster"
         if (!move.lengthSq()) return;
         const dist = this.camera.position.distanceTo(this.orbit.target);
-        const speed = Math.max(6, dist * 0.9);
+        let speed = Math.max(6, dist * 0.9);
+        if (this.rightHeld && (k.has('shift') || k.has('shiftHeld'))) speed *= 3;
+        this.camAnim = null;
         move.normalize().multiplyScalar(speed * dt);
         this.camera.position.add(move);
         this.orbit.target.add(move);
@@ -1136,16 +1226,18 @@ export class Viewport {
         const c = box.getCenter(new THREE.Vector3());
         const r = Math.max(3, box.getSize(new THREE.Vector3()).length());
         const dir = this.camera.position.clone().sub(this.orbit.target).normalize();
-        this.orbit.target.copy(c);
-        this.camera.position.copy(c).addScaledVector(dir, r * 1.4);
+        this.animateTo(c.clone().addScaledVector(dir, r * 1.4), c);
     }
     /** Point the view at a box ({ min, max } arrays) so all of it is in sight. */
     frameBox(box) {
         if (!box) return;
         const c = new THREE.Vector3((box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2);
         const r = Math.max(10, Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]) / 2);
+        const pos = c.clone().add(new THREE.Vector3(0.6, 0.55, 0.6).normalize().multiplyScalar(r * 1.15));
+        if (this._booted) { this.animateTo(pos, c); return; }
+        this._booted = true;   // the first framing (on load) is instant
         this.orbit.target.copy(c);
-        this.camera.position.copy(c).add(new THREE.Vector3(0.6, 0.55, 0.6).normalize().multiplyScalar(r * 1.15));
+        this.camera.position.copy(pos);
         this.camera.lookAt(c);
     }
     // Play one camera path, or several in a row (the menu loop: each path once, in order).

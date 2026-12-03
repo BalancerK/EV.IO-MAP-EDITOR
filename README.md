@@ -13,6 +13,10 @@ server (for example `python -m http.server`) and open `index.html`.
 
 - **Blocks**: box, floor, wall, ramp, stairs, corner wedge, pillar, platform. Snap to a grid, move,
   rotate and resize with the gizmo or by typing numbers.
+- **Easy to move around**: right-drag to look around what is under the mouse, hold the right
+  button and fly with WASD (Q/E down/up, Shift faster), scroll to zoom towards the mouse,
+  double-click any spot to glide there, and Top / Front / Side / 3D / Whole map views (keys 1-4
+  and Home). The Scene list is grouped by kind and searchable. Press **?** for every control.
 - **Fast building**: Shift-click or drag a box to select several pieces, then move or turn them
   together; copy and paste (Ctrl+C / Ctrl+V, also between maps and tabs); turn 90° with `[` / `]`;
   *Mirror copy* across the map's centre line (team spawns swap) for symmetrical maps, or flip in
