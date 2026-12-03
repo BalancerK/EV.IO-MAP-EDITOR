@@ -13,10 +13,11 @@
 // Blocks are merged into a few big meshes (one per material + collision kind + shadow setting),
 // as ev.io's own guide recommends: the object count, not the triangle count, is what costs frames.
 
-import { buildBlockTriangles } from './geometry.js';
+import { buildBlockTriangles, worldUVs } from './geometry.js';
 import { COLLISION, LAYERS } from './document.js';
 import { NODE, MESH, LIGHT } from '../evmap/format.js';
-import { docAsset, docBounds } from './assets.js';
+import { docAsset, docBounds, getAsset } from './assets.js';
+import { mergePack } from './packs.js';
 import { modelFileTransform, mat3ToQuat } from './importer.js';
 
 const MAX_TRIS_PER_MESH = 21000;   // the guide's per-object limit is 21,875 triangles
@@ -115,8 +116,16 @@ export function generateCameraPaths(doc, newId, count = 6, seconds = 25) {
     return paths;
 }
 
+// A block material's image: `texture` names a stored one-texture pack (src/model/textures.js).
+// Missing (not loaded in this browser) -> untextured.
+export function materialTexture(m) {
+    if (!m || !m.texture) return null;
+    const a = getAsset(m.texture);
+    return a && a.textures && a.textures[0] ? a.textures[0] : null;
+}
+
 // Merge blocks into meshes. Returns { meshes, nodes } in file space.
-function buildMeshes(doc, materialIndex) {
+function buildMeshes(doc, materialIndex, tileOf = () => 0) {
     const groups = new Map();
     for (const block of doc.blocks) {
         const kind = block.collision || COLLISION.SOLID;
@@ -124,10 +133,12 @@ function buildMeshes(doc, materialIndex) {
         const shadows = kind !== COLLISION.INVISIBLE && block.shadows !== false;
         const layer = LAYERS[block.layer] || LAYERS.world;   // drop ship / ship doors (battle royale)
         const key = `${mat}|${kind}|${shadows}|${layer}`;
-        if (!groups.has(key)) groups.set(key, { mat, kind, shadows, layer, positions: [], normals: [] });
+        const tile = kind === COLLISION.INVISIBLE ? 0 : tileOf(block.materialId);
+        if (!groups.has(key)) groups.set(key, { mat, kind, shadows, layer, positions: [], normals: [], uvs: tile ? [] : null });
         const g = groups.get(key);
         const t = buildBlockTriangles(block);
         for (let i = 0; i < t.positions.length; i++) { g.positions.push(t.positions[i]); g.normals.push(t.normals[i]); }
+        if (g.uvs) for (const v of worldUVs(t.positions, t.normals, tile)) g.uvs.push(v);
     }
 
     const meshes = [], nodes = [];
@@ -135,14 +146,18 @@ function buildMeshes(doc, materialIndex) {
         const triCount = g.positions.length / 9;
         for (let start = 0; start < triCount; start += MAX_TRIS_PER_MESH) {
             const end = Math.min(triCount, start + MAX_TRIS_PER_MESH);
-            const verts = [], normals = [], index = [];
-            const seen = new Map();   // dedupe identical (position, normal) corners
+            const verts = [], normals = [], uvs = [], index = [];
+            const seen = new Map();   // dedupe identical (position, normal, uv) corners
             const vertexOf = (i) => {
                 const px = -g.positions[i * 3], py = g.positions[i * 3 + 1], pz = g.positions[i * 3 + 2];
                 const nx = -g.normals[i * 3], ny = g.normals[i * 3 + 1], nz = g.normals[i * 3 + 2];
-                const key = `${px.toFixed(4)},${py.toFixed(4)},${pz.toFixed(4)},${nx.toFixed(3)},${ny.toFixed(3)},${nz.toFixed(3)}`;
+                let key = `${px.toFixed(4)},${py.toFixed(4)},${pz.toFixed(4)},${nx.toFixed(3)},${ny.toFixed(3)},${nz.toFixed(3)}`;
+                if (g.uvs) key += `,${g.uvs[i * 2].toFixed(4)},${g.uvs[i * 2 + 1].toFixed(4)}`;
                 let v = seen.get(key);
-                if (v === undefined) { v = verts.length / 3; seen.set(key, v); verts.push(px, py, pz); normals.push(nx, ny, nz); }
+                if (v === undefined) {
+                    v = verts.length / 3; seen.set(key, v); verts.push(px, py, pz); normals.push(nx, ny, nz);
+                    if (g.uvs) uvs.push(g.uvs[i * 2], g.uvs[i * 2 + 1]);
+                }
                 return v;
             };
             for (let tri = start; tri < end; tri++) {
@@ -151,7 +166,11 @@ function buildMeshes(doc, materialIndex) {
             }
             if (!verts.length) continue;   // the client cannot read an empty vertex buffer
             const meshIndex = meshes.length;
-            meshes.push({ features: MESH.NORMALS, vertexBuffer: Float32Array.from(verts), normalBuffer: Float32Array.from(normals), submeshes: [{ indexBuffer: Uint16Array.from(index) }] });
+            meshes.push({
+                features: MESH.NORMALS | (g.uvs ? MESH.UV : 0), vertexBuffer: Float32Array.from(verts), normalBuffer: Float32Array.from(normals),
+                ...(g.uvs ? { uvBuffer: Float32Array.from(uvs) } : {}),
+                submeshes: [{ indexBuffer: Uint16Array.from(index) }],
+            });
             let features = 0;
             if (g.kind !== COLLISION.INVISIBLE) features |= NODE.RENDER;
             if (g.kind !== COLLISION.VISUAL) features |= NODE.COLLISION;
@@ -199,14 +218,14 @@ export function svd3(M) {
 
 const IDENTITY_Q = { x: 0, y: 0, z: 0, w: 1 };
 // File-space node(s) for an imported model.
-function modelNode(md, meshIndex) {
+function modelNode(md, meshIndex, materials = md.materials, collide = md.collide) {
     let features = 0;
     if (md.render) features |= NODE.RENDER;
-    if (md.collide) features |= NODE.COLLISION;
+    if (collide) features |= NODE.COLLISION;
     if (md.shadows) features |= NODE.SHADOWS;
     const node = {
         features, name: (md.name || '').replace(/[^\x20-\x7e]/g, '').slice(0, 255), children: [],
-        targetObjectIndex: meshIndex, materialIndices: md.render ? md.materials : undefined, collisionLayer: md.collisionLayer ?? 1,
+        targetObjectIndex: meshIndex, materialIndices: md.render ? materials : undefined, collisionLayer: md.collisionLayer ?? 1,
     };
     if (!md.matrix) return { ...node, transform: modelFileTransform(md) };
     // Sheared: the file's world matrix W = S G S, written as a parent (U, s) and a child (V^T).
@@ -240,24 +259,83 @@ export function compileDocument(doc) {
     // An opened map's own materials come first, unchanged; the editor's follow.
     const baseMaterials = asset ? (asset.materialsEx || asset.materials) : [];
     const materialIndex = new Map(used.map((id, i) => [id, i + baseMaterials.length]));
-    const materials = mats.map((m) => ({
-        color: hexToRgb(m.color), colorAlpha: m.opacity ?? 1,
-        metallic: m.metallic ?? 0.25, roughness: m.roughness ?? 0.5,
-        ...(m.emissive && m.emissive !== '#000000' ? { emissionColor: hexToRgb(m.emissive), emissionIntensity: m.emissiveIntensity ?? 1 } : {}),
-    }));
+    // Textured block materials: the image (a one-texture pack, see materialTexture) goes after the
+    // opened map's own textures; the blocks get world-space UVs (buildMeshes).
+    const blockTextures = [], blockTextureIndex = new Map();
+    const baseTexCount = asset ? asset.textures.length : 0;
+    const textureOf = (m) => {
+        const tex = materialTexture(m);
+        if (!tex) return undefined;
+        if (!blockTextureIndex.has(m.texture)) { blockTextureIndex.set(m.texture, baseTexCount + blockTextures.length); blockTextures.push(tex); }
+        return blockTextureIndex.get(m.texture);
+    };
+    const materials = mats.map((m) => {
+        const map = textureOf(m);
+        return {
+            color: hexToRgb(m.color), colorAlpha: m.opacity ?? 1,
+            metallic: m.metallic ?? 0.25, roughness: m.roughness ?? 0.5,
+            ...(map !== undefined ? { colorMapIndex: map } : {}),
+            ...(m.emissive && m.emissive !== '#000000' ? { emissionColor: hexToRgb(m.emissive), emissionIntensity: m.emissiveIntensity ?? 1 } : {}),
+        };
+    });
+    const tileOf = (id) => { const m = doc.materials.find((x) => x.id === id); return m && materialTexture(m) ? (m.tile > 0 ? m.tile : 2) : 0; };
 
     // The opened map's meshes (only those still used), written back byte-for-byte; then the blocks.
     const meshes = [], nodes = [];
     if (asset) {
         const meshMap = new Map();
         for (const md of doc.models || []) {
+            if (md.asset) continue;   // from a pack, below
             if (!md.render && !md.collide) continue;
             if (!asset.meshes[md.mesh]) continue;
             if (!meshMap.has(md.mesh)) { meshMap.set(md.mesh, meshes.length); meshes.push(asset.meshes[md.mesh]); }
             nodes.push(modelNode(md, meshMap.get(md.mesh)));
         }
     }
-    const built = buildMeshes(doc, materialIndex);
+    // Pieces from packs (imported models, library props): their meshes, materials and textures are
+    // appended after the map's own, renumbered. A piece with simple collision is two nodes: the
+    // detailed mesh drawn only, and its collision shell collided only (how official maps do it).
+    const packOut = { meshes: [], materials: [], textures: [] };
+    const baseTextureCount = baseTexCount + blockTextures.length;
+    const baseMatCount = (asset ? (asset.materialsEx || asset.materials).length : 0) + materials.length;
+    const byPack = new Map();
+    for (const md of doc.models || []) {
+        if (!md.asset || !(md.render || md.collide)) continue;
+        if (!byPack.has(md.asset)) byPack.set(md.asset, []);
+        byPack.get(md.asset).push(md);
+    }
+    const packMeshStart = meshes.length;
+    for (const [key, list] of byPack) {
+        const pack = getAsset(key);
+        if (!pack) throw new Error("A piece's model is not loaded yet (it is kept in this browser). Reload the page, or import the model again.");
+        const usedMeshes = new Set(), usedMats = new Set();
+        for (const md of list) {
+            usedMeshes.add(md.mesh);
+            if (md.collisionMode === 'simple' && md.proxy !== undefined && md.collide) usedMeshes.add(md.proxy);
+            for (const i of md.materials || []) usedMats.add(i);
+        }
+        const before = packOut.materials.length;
+        const map = mergePack(packOut, pack, usedMeshes, usedMats);
+        // mergePack numbers textures within packOut: shift them after the map's own.
+        for (let i = before; i < packOut.materials.length; i++) {
+            const e = packOut.materials[i];
+            if (e.shader === 0 && e.material) {
+                for (const f of ['colorMapIndex', 'emissionMapIndex', 'metallicMapIndex', 'roughnessMapIndex', 'occlusionMapIndex', 'normalMapIndex']) {
+                    if (e.material[f] !== undefined && e.material[f] >= 0) e.material[f] += baseTextureCount;
+                }
+            } else if (e.shader === 1 && e.material) e.material.mainTextureIndex += baseTextureCount;
+        }
+        for (const md of list) {
+            const mats = (md.materials || []).map((i) => baseMatCount + map.material(i));
+            const simple = md.collisionMode === 'simple' && md.proxy !== undefined && md.collide;
+            if (md.render) nodes.push(modelNode(md, packMeshStart + map.mesh(md.mesh), mats, md.collide && !simple));
+            if (simple || (!md.render && md.collide)) {
+                nodes.push(modelNode({ ...md, render: false, shadows: false }, packMeshStart + map.mesh(simple ? md.proxy : md.mesh), mats, true));
+            }
+        }
+    }
+    meshes.push(...packOut.meshes);
+    const built = buildMeshes(doc, materialIndex, tileOf);
     for (const n of built.nodes) n.targetObjectIndex += meshes.length;
     meshes.push(...built.meshes);
     nodes.push(...built.nodes);
@@ -274,10 +352,12 @@ export function compileDocument(doc) {
     let shadowSeen = false;
     const out = {
         meshes,
-        textures: asset ? asset.textures : [],
-        ...(asset && asset.materialsEx
-            ? { materialsEx: [...asset.materialsEx, ...materials.map((material) => ({ shader: 0, material }))] }
-            : { materials: [...baseMaterials, ...materials] }),
+        textures: [...(asset ? asset.textures : []), ...blockTextures, ...packOut.textures],
+        ...((asset && asset.materialsEx) || packOut.materials.some((e) => e.shader !== 0)
+            ? { materialsEx: [
+                ...(asset && asset.materialsEx ? asset.materialsEx : baseMaterials.map((material) => ({ shader: 0, material }))),
+                ...materials.map((material) => ({ shader: 0, material })), ...packOut.materials] }
+            : { materials: [...baseMaterials, ...materials, ...packOut.materials.map((e) => e.material)] }),
         rootObject: { features: 0, transform: { position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 } }, children: nodes },
         ...(doc.base || doc.weaponSpawns.some((w) => w.spawnList !== undefined)
             ? { weaponSpawnsEx: doc.weaponSpawns.map((w) => ({ features: 0, position: mirror(w.position), spawnList: w.spawnList ?? commonSpawnList(doc) })) }

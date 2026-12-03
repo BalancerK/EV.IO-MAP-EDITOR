@@ -11,8 +11,24 @@ server (for example `python -m http.server`) and open `index.html`.
 
 ## What you can build
 
-- **Blocks**: box, floor, wall, ramp, stairs, corner wedge, pillar, platform. Snap to a grid, move,
-  rotate and resize with the gizmo or by typing numbers.
+- **Blocks**: box, floor, wall, ramp, stairs, corner wedge, pillar, platform, terrain. Snap to a
+  grid, move, rotate and resize with the gizmo or by typing numbers.
+- **3D models, like the official maps**: official maps are mostly detailed models made in a 3D
+  tool (100k-600k triangles) with a few simple invisible shapes doing the colliding. **Import
+  model** takes a `.glb`, a `.gltf` (pick its `.bin` and textures too) or an `.obj`, with its
+  materials and textures, and places it in the middle of the view. Its collision can be
+  *Detailed* (the exact shape), *Simple* (a box shell built around it, the default for models
+  over 3,000 triangles) or *None* (decoration). Imported models are kept in the browser and
+  saved inside the project file.
+- **Prop library**: select anything (blocks, imported models, pieces of an opened official map,
+  spawns) and **Save to library**; it appears in the Library list in every map, ready to place
+  again. Copy and paste of imported models also works between maps.
+- **Terrain**: a **Terrain** block is ground you sculpt. Pick the **Sculpt** tool (T) and hold the
+  left button on it to raise hills (Shift lowers), or switch the brush to Smooth or Flatten; set
+  the brush size and strength. Players collide with the sculpted surface. The detail (16-96 grid
+  cells a side) can be changed later without losing the shape.
+- **Repeat**: *Repeat…* under Arrange makes copies of the selection in a row, or rows of them
+  (fences, pillars, seats, crate stacks), each a set distance further.
 - **Easy to move around**: right-drag to look around what is under the mouse, hold the right
   button and fly with WASD (Q/E down/up, Shift faster), scroll to zoom towards the mouse,
   double-click any spot to glide there, and Top / Front / Side / 3D / Whole map views (keys 1-4
@@ -23,7 +39,10 @@ server (for example `python -m http.server`) and open `index.html`.
   place; hide (H) and lock pieces from the scene list. Arrow keys move the view; Space
   (or PgUp) raises it and Shift (or PgDn) lowers it.
 - **Collision per block**: solid, decoration (visible, no collision) or invisible wall.
-- **Materials**: colour, roughness, opacity, glow.
+- **Materials**: colour, roughness, opacity, glow, and a **texture**: bricks, wood planks, floor
+  tiles, concrete, grass, sand, metal plate, hazard stripes, or your own image, repeating every
+  *Texture size* metres. Textures line up across neighbouring blocks (they are mapped in world
+  space), and the colour tints them.
 - **Gameplay objects**: free-for-all and team spawns with facing, weapon spawns, teleporters with
   links (placing one right after another pairs them), bot nav nodes (chained as you place them),
   battle royale circle.
@@ -102,6 +121,12 @@ that structure:
   triangles), because the object count, not the triangle count, is what costs frame rate.
 - The client cannot read an empty vertex buffer (it does not skip the marker byte), so the writer
   refuses to emit one.
+- Imported models, textures and library props are *packs* (`src/model/packs.js`): small `.evmap`
+  files of their own, stored in the browser under their content hash. On export their meshes,
+  materials and textures are merged in after the map's own, renumbered. A *Simple* collision
+  piece becomes two objects: the model drawn but not solid, and its box shell solid but not drawn.
+- Textured blocks get world-space UVs (one repeat per *Texture size* metres on each face's two
+  axes), written as the mesh's UV buffer, with the image as the material's colour map.
 
 ## Tests
 
@@ -112,6 +137,8 @@ node tests/test_edit.js                               # selection, copy/paste, m
 node tests/test_navgen.js                             # bot nav generation, server pathfinder
 node tests/test_walk.js                               # walk-test movement and collision
 node tests/test_import.js [maps...]                   # open -> export -> compare real .evmap files
+node tests/test_packs.js                              # imported models: materials, collision shells, merging
+node tests/test_terrain.js                            # terrain brushes, textures, repeat, prop library
 python -m http.server 8765 --bind 127.0.0.1           # then, in another terminal:
 node tests/browser_smoke.js                           # real mouse events in headless Chrome
 ```

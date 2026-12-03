@@ -5,7 +5,7 @@
 //
 // A block's `position` is the centre of its bounding box.
 
-export const SHAPES = ['box', 'ramp', 'stairs', 'cylinder', 'wedge-corner'];
+export const SHAPES = ['box', 'ramp', 'stairs', 'cylinder', 'wedge-corner', 'terrain'];
 
 // Each face: an array of corner points (convex polygon, counter-clockwise seen from outside).
 function boxFaces(sx, sy, sz) {
@@ -77,6 +77,94 @@ function cylinderFaces(sx, sy, sz, segments) {
     return faces;
 }
 
+// ------------------------------------------------------------------ terrain
+// A terrain block is a slab whose top is a height grid: `grid` cells a side, `heights` row by row
+// ((grid + 1)^2 values, x fastest), each raising the top above the slab's flat top (y = size.y / 2).
+// Sculpted with the Sculpt tool; collision follows the surface exactly, like the official maps'
+// ground meshes. Sides drop to the slab's bottom, so it stays a closed solid.
+export const TERRAIN_GRID = 32;
+export function terrainGrid(block) { return Math.max(2, Math.min(96, Math.round(block.grid || TERRAIN_GRID))); }
+export function terrainHeights(block) {
+    const n = terrainGrid(block), count = (n + 1) * (n + 1);
+    const h = Array.isArray(block.heights) && block.heights.length === count ? block.heights : null;
+    return h || new Array(count).fill(0);
+}
+/** Heights on an n-cell grid resampled to m cells (bilinear). */
+export function resampleHeights(h, n, m) {
+    const out = new Array((m + 1) * (m + 1));
+    const at = (i, j) => h[Math.min(n, j) * (n + 1) + Math.min(n, i)];
+    for (let j = 0; j <= m; j++) for (let i = 0; i <= m; i++) {
+        const x = (i / m) * n, z = (j / m) * n, i0 = Math.floor(x), j0 = Math.floor(z), fx = x - i0, fz = z - j0;
+        out[j * (m + 1) + i] = round2((at(i0, j0) * (1 - fx) + at(i0 + 1, j0) * fx) * (1 - fz) + (at(i0, j0 + 1) * (1 - fx) + at(i0 + 1, j0 + 1) * fx) * fz);
+    }
+    return out;
+}
+const round2 = (v) => Math.round(v * 100) / 100;
+
+/**
+ * One brush dab at local (x, z) (block space, metres from its centre). mode: 'raise' | 'lower' |
+ * 'smooth' | 'flatten' (to `target`, a height above the slab top). Returns new heights.
+ */
+export function sculptHeights(block, x, z, { mode = 'raise', radius = 4, strength = 0.5, target = 0 } = {}) {
+    const n = terrainGrid(block), h = terrainHeights(block).slice();
+    const sx = block.size.x, sz = block.size.z, floor = -block.size.y + 0.05;
+    const cx = sx / n, cz = sz / n;
+    const i0 = Math.max(0, Math.floor((x - radius + sx / 2) / cx)), i1 = Math.min(n, Math.ceil((x + radius + sx / 2) / cx));
+    const j0 = Math.max(0, Math.floor((z - radius + sz / 2) / cz)), j1 = Math.min(n, Math.ceil((z + radius + sz / 2) / cz));
+    const src = mode === 'smooth' ? terrainHeights(block) : null;
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const px = -sx / 2 + i * cx, pz = -sz / 2 + j * cz;
+        const d = Math.hypot(px - x, pz - z) / radius;
+        if (d >= 1) continue;
+        const w = (1 - d * d) * (1 - d * d) * strength;   // smooth falloff
+        const k = j * (n + 1) + i;
+        let v = h[k];
+        if (mode === 'raise') v += w * 0.5;
+        else if (mode === 'lower') v -= w * 0.5;
+        else if (mode === 'flatten') v += (target - v) * Math.min(1, w);
+        else if (mode === 'smooth') {
+            let s = 0, c = 0;
+            for (const [di, dj] of [[-1, 0], [1, 0], [0, -1], [0, 1], [0, 0]]) {
+                const a = i + di, b = j + dj;
+                if (a < 0 || b < 0 || a > n || b > n) continue;
+                s += src[b * (n + 1) + a]; c++;
+            }
+            v += (s / c - v) * Math.min(1, w);
+        }
+        h[k] = round2(Math.max(floor, Math.min(200, v)));
+    }
+    return h;
+}
+/** Height of the terrain's top at local (x, z): slab top + the interpolated grid height. */
+export function terrainHeightAt(block, x, z) {
+    const n = terrainGrid(block), h = terrainHeights(block);
+    const fx = Math.max(0, Math.min(n, (x / block.size.x + 0.5) * n)), fz = Math.max(0, Math.min(n, (z / block.size.z + 0.5) * n));
+    const i = Math.min(n - 1, Math.floor(fx)), j = Math.min(n - 1, Math.floor(fz)), u = fx - i, v = fz - j;
+    const at = (a, b) => h[b * (n + 1) + a];
+    return block.size.y / 2 + (at(i, j) * (1 - u) + at(i + 1, j) * u) * (1 - v) + (at(i, j + 1) * (1 - u) + at(i + 1, j + 1) * u) * v;
+}
+function terrainFaces(block) {
+    const n = terrainGrid(block), h = terrainHeights(block);
+    const X = block.size.x / 2, Y = block.size.y / 2, Z = block.size.z / 2;
+    const xs = (i) => -X + (2 * X * i) / n, zs = (j) => -Z + (2 * Z * j) / n;
+    const top = (i, j) => [xs(i), Y + h[j * (n + 1) + i], zs(j)];
+    const faces = [];
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+        const A = top(i, j), B = top(i + 1, j), C = top(i + 1, j + 1), D = top(i, j + 1);
+        faces.push([D, C, B], [D, B, A]);
+    }
+    for (let i = 0; i < n; i++) {
+        faces.push([[xs(i), -Y, Z], [xs(i + 1), -Y, Z], top(i + 1, n), top(i, n)]);        // +z
+        faces.push([[xs(i + 1), -Y, -Z], [xs(i), -Y, -Z], top(i, 0), top(i + 1, 0)]);      // -z
+    }
+    for (let j = 0; j < n; j++) {
+        faces.push([[X, -Y, zs(j + 1)], [X, -Y, zs(j)], top(n, j), top(n, j + 1)]);        // +x
+        faces.push([[-X, -Y, zs(j)], [-X, -Y, zs(j + 1)], top(0, j + 1), top(0, j)]);      // -x
+    }
+    faces.push([[-X, -Y, -Z], [X, -Y, -Z], [X, -Y, Z], [-X, -Y, Z]]);                   // bottom
+    return faces;
+}
+
 export function shapeFaces(block) {
     const { x: sx, y: sy, z: sz } = block.size;
     switch (block.shape) {
@@ -84,6 +172,7 @@ export function shapeFaces(block) {
         case 'wedge-corner': return cornerFaces(sx, sy, sz);
         case 'stairs': return stairFaces(sx, sy, sz, block.steps);
         case 'cylinder': return cylinderFaces(sx, sy, sz, block.segments);
+        case 'terrain': return terrainFaces(block);
         default: return boxFaces(sx, sy, sz);
     }
 }
@@ -143,4 +232,21 @@ export function blocksBounds(blocks) {
         }
     }
     return { min, max };
+}
+
+// Texture coordinates for textured block materials: world-space box mapping, so a texture tiles
+// evenly across every block whatever its size, and neighbouring blocks line up. Each face takes the
+// two world axes it spans (floors x/z, walls x/y or z/y); one repeat covers `tile` metres. v grows
+// upward on walls, so images stand upright (the game, like the editor, draws v = 1 at the top).
+export function worldUVs(positions, normals, tile = 2) {
+    const k = 1 / (tile > 0 ? tile : 2);
+    const uv = new Array((positions.length / 3) * 2);
+    for (let i = 0, j = 0; i < positions.length; i += 3, j += 2) {
+        const ax = Math.abs(normals[i]), ay = Math.abs(normals[i + 1]), az = Math.abs(normals[i + 2]);
+        const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+        if (ay >= ax && ay >= az) { uv[j] = x * k; uv[j + 1] = -z * k; }
+        else if (ax >= az) { uv[j] = (normals[i] > 0 ? -z : z) * k; uv[j + 1] = y * k; }
+        else { uv[j] = (normals[i + 2] > 0 ? x : -x) * k; uv[j + 1] = y * k; }
+    }
+    return uv;
 }

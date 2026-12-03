@@ -162,22 +162,38 @@ function writeMesh(w, m) {
 
 function writeMaterial(w, m) {
     if (m.raw) { w.bytesN(m.raw); return; }
+    // Every field readMaterial knows, in the same order (re-encoding a material whose texture
+    // indices were renumbered, e.g. when an imported model is merged into a map).
     let f = MAT.COLOR;
     let f2 = 0;
     if (m.colorMapIndex !== undefined) f |= MAT.COLOR_MAP;
     if (m.emissionColor) f |= MAT.EMISSION;
+    if (m.emissionMapIndex !== undefined) f |= MAT.EMISSION_MAP;
     if (m.emissionIntensity !== undefined) f |= MAT.EMISSION_INTENSITY;
     if (m.metallic !== undefined) f |= MAT.METALLIC;
+    if (m.metallicMapIndex !== undefined) f |= MAT.METALLIC_MAP;
     if (m.roughness !== undefined) f2 |= MAT2.ROUGHNESS;
+    if (m.roughnessMapIndex !== undefined && m.roughnessMapIndex >= 0) f2 |= MAT2.ROUGHNESS_MAP;
+    if (m.occlusionMapIndex !== undefined && m.occlusionMapIndex >= 0) f2 |= MAT2.OCCLUSION_MAP;
+    if (m.occlusionMultiplier !== undefined) f2 |= MAT2.OCCLUSION_MULT;
+    if (m.normalMapIndex !== undefined && m.normalMapIndex >= 0) f2 |= MAT2.NORMAL_MAP;
+    if (m.uvScaleOffset) f2 |= MAT2.UV_SCALE_OFFSET;
     if (f2) f |= MAT.EXT;
     w.u8(f);
     if (f & MAT.EXT) w.u8(f2);
-    w.rgba32({ ...m.color, a: m.colorAlpha ?? 1 });
+    w.rgba32({ ...(m.color || { r: 1, g: 1, b: 1 }), a: m.colorAlpha ?? 1 });
     if (f & MAT.COLOR_MAP) w.u16(m.colorMapIndex);
     if (f & MAT.EMISSION) w.rgb24(m.emissionColor);
+    if (f & MAT.EMISSION_MAP) w.u16(m.emissionMapIndex);
     if (f & MAT.EMISSION_INTENSITY) w.f32(m.emissionIntensity);
     if (f & MAT.METALLIC) w.f32(m.metallic);
+    if (f & MAT.METALLIC_MAP) w.u16(m.metallicMapIndex);
     if (f2 & MAT2.ROUGHNESS) w.f32(m.roughness);
+    if (f2 & MAT2.ROUGHNESS_MAP) w.i16(m.roughnessMapIndex);
+    if (f2 & MAT2.OCCLUSION_MAP) w.i16(m.occlusionMapIndex);
+    if (f2 & MAT2.OCCLUSION_MULT) w.f32(m.occlusionMultiplier);
+    if (f2 & MAT2.NORMAL_MAP) w.i16(m.normalMapIndex);
+    if (f2 & MAT2.UV_SCALE_OFFSET) w.vec4(m.uvScaleOffset);
 }
 
 function writeNode(w, n) {
@@ -197,6 +213,11 @@ function writeMaterialEx(w, e) {
     w.u8(e.shader);
     if (e.raw) w.bytesN(e.raw);
     else if (e.shader === 0) writeMaterial(w, e.material);
+    else if (e.shader === 1) {
+        const m = e.material;
+        w.rgba32(m.color); w.u16(m.mainTextureIndex); w.vec4(m.ambientColor); w.vec4(m.specularColor); w.f32(m.glossiness);
+        w.vec4(m.rimColor); w.f32(m.rimAmount); w.f32(m.rimThreshold); w.f32(m.outlineThickness); w.rgba32(m.outlineColor);
+    } else if (e.shader === 2) w.rgb24(e.material.color);
     else if (e.shader !== 3) throw new Error(`cannot encode a shader ${e.shader} material without its original bytes`);
 }
 

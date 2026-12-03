@@ -175,7 +175,12 @@ export function fromClipboardText(text, baseKey = null) {
         if (data && data.format === CLIP_TAG && data.groups && typeof data.groups === 'object') {
             const groups = {};
             for (const list of LIST_KINDS) if (Array.isArray(data.groups[list])) groups[list] = data.groups[list];
-            if (groups.models && (!baseKey || data.base !== baseKey)) delete groups.models;
+            // Pieces of the opened map need that same map; imported models and library props
+            // (their own `asset` pack) paste anywhere.
+            if (groups.models && (!baseKey || data.base !== baseKey)) {
+                groups.models = groups.models.filter((m) => m.asset);
+                if (!groups.models.length) delete groups.models;
+            }
             return Object.keys(groups).length ? groups : null;
         }
     } catch { /* not ours */ }
@@ -198,4 +203,56 @@ export function eulerXYZFromMatrix(m) {
     else { x = Math.atan2(m32, m22); z = 0; }
     const d = (v) => { const r = r3(v * 180 / Math.PI); return Object.is(r, -0) ? 0 : r; };
     return { x: d(x), y: d(y), z: d(z) };
+}
+
+// ------------------------------------------------------------------ the prop library
+/**
+ * A selection as a library item, kept across maps: deep copies placed around the item's own origin
+ * (centre, standing on y = 0), the block materials it uses, and the stored files its pieces need
+ * (an imported model's pack, or for a piece of an opened map, that map's file).
+ */
+export function libraryItemFrom(doc, selection, name) {
+    const groups = collect(doc, selection);
+    delete groups.cameraPaths;
+    if (groups.models) for (const m of groups.models) if (!m.asset && doc.base) { m.asset = doc.base.key; m.source = m.source || doc.base.file; }
+    const keys = [...new Set((groups.models || []).map((m) => m.asset).filter(Boolean))];
+    const c = centreOf(groups);
+    let minY = Infinity;
+    for (const [list, items] of Object.entries(groups)) for (const it of items) {
+        if (!it.position) continue;
+        minY = Math.min(minY, list === 'blocks' ? it.position.y - (it.size?.y || 0) / 2 : it.position.y);
+    }
+    translate(groups, { x: -c.x, y: -(Number.isFinite(minY) ? minY : c.y), z: -c.z });
+    const matIds = new Set((groups.blocks || []).map((b) => b.materialId));
+    const materials = (doc.materials || []).filter((m) => matIds.has(m.id)).map((m) => ({ ...m }));
+    const counts = Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, v.length]));
+    return { id: newId('lib'), name: String(name || 'Prop').slice(0, 60), savedAt: Date.now(), groups, materials, keys, counts };
+}
+
+/** Put a copy of a library item into the map at `at`; returns the selection entries for it. */
+export function placeLibraryItem(doc, item, at) {
+    const groups = remapIds(JSON.parse(JSON.stringify(item.groups)));
+    translate(groups, at);
+    for (const m of item.materials || []) if (!doc.materials.some((x) => x.id === m.id)) doc.materials.push({ ...m });
+    return insert(doc, groups);
+}
+
+// ------------------------------------------------------------------ repeat
+/**
+ * Copies of the selection in a row (`count` in all, the original first, each `step` further on) and
+ * optionally in `rows` such rows, each `rowStep` further on: fences, pillars, seats, crate stacks.
+ * Returns the selection entries of the new copies.
+ */
+export function repeatSelection(doc, selection, { count = 3, step = { x: 4, y: 0, z: 0 }, rows = 1, rowStep = { x: 0, y: 0, z: 4 } } = {}) {
+    const sel = selection.filter((s) => s.kind !== 'brCircle');
+    const base = collect(doc, sel);
+    const n = Math.max(1, Math.min(100, Math.round(count))), m = Math.max(1, Math.min(100, Math.round(rows)));
+    const created = [];
+    for (let r = 0; r < m; r++) for (let c = 0; c < n; c++) {
+        if (!r && !c) continue;
+        const g = remapIds(JSON.parse(JSON.stringify(base)));
+        translate(g, { x: step.x * c + rowStep.x * r, y: step.y * c + rowStep.y * r, z: step.z * c + rowStep.z * r });
+        created.push(...insert(doc, g));
+    }
+    return created;
 }

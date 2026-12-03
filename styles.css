@@ -359,3 +359,20 @@ kbd { font-family: var(--font-mono); font-size: 10px; padding: 0 4px; border: 1p
 .group h2 .fold-toggle .caret { width: 10px; text-align: center; }
 .group.folded > :not(h2) { display: none; }
 .group.folded { padding-bottom: 10px; }
+
+/* Prop library (sidebar). */
+.library-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.library-item { display: flex; gap: 4px; align-items: stretch; }
+.library-place { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 5px 8px; text-align: left; }
+.library-name { font-size: 12px; font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.library-meta { font-size: 11px; color: var(--text-dim); }
+.library-del { width: 26px; opacity: 0.6; }
+.library-del:hover { opacity: 1; color: var(--danger); }
+.group .hint { margin: 0; font-size: 12px; color: var(--text-dim); }
+#inspector button.wide { width: 100%; }
+
+/* Sculpt tool brush panel; Repeat fields. */
+.sculpt-panel { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.sculpt-panel .seg button { font-size: 11px; padding-inline: 4px; }
+.card .repeat { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line, rgba(255,255,255,0.08)); }
+.sculpt-panel[hidden] { display: none; }

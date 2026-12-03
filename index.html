@@ -19,7 +19,7 @@
     (function () {
         var MODULES = ['app.js', 'editor/filestore.js', 'editor/viewport.js', 'evmap/binary.js', 'evmap/format.js',
             'evmap/gltf.js', 'model/assets.js', 'model/compile.js', 'model/document.js', 'model/edit.js',
-            'model/geometry.js', 'model/importer.js', 'model/navgen.js', 'model/walk.js', 'model/dropship.js'];
+            'model/geometry.js', 'model/importer.js', 'model/navgen.js', 'model/walk.js', 'model/dropship.js', 'model/packs.js', 'model/modelimport.js', 'model/textures.js'];
         var v = String(Date.parse(document.lastModified) || Date.now());
         var imports = {
             'three': 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
@@ -44,6 +44,7 @@
             <button id="btn-new" type="button">New</button>
             <button id="btn-open" type="button" title="Open a saved project (.mapproject.json) or any ev.io map (.evmap)">Open</button>
             <button id="btn-save" type="button" title="Save the project as a .json file you can open again (Ctrl+S)">Save project</button>
+            <button id="btn-import-model" type="button" title="Import a 3D model (.glb, .gltf with its .bin and textures, or .obj) as a map piece, the way official maps are built">Import model</button>
             <span class="sep" aria-hidden="true"></span>
             <button id="btn-undo" type="button" title="Undo (Ctrl+Z)">Undo</button>
             <button id="btn-redo" type="button" title="Redo (Ctrl+Y)">Redo</button>
@@ -54,6 +55,7 @@
             <button id="btn-export" type="button" class="primary" title="Export the map as an .evmap file for ev.io">Export .evmap</button>
         </nav>
         <input id="file-input" type="file" accept=".json,application/json,.evmap" hidden>
+        <input id="model-input" type="file" accept=".glb,.gltf,.obj,.bin,.png,.jpg,.jpeg,.webp" multiple hidden>
     </header>
 
     <main class="workspace">
@@ -63,6 +65,18 @@
                 <div class="seg" role="radiogroup" aria-label="Tool">
                     <button type="button" data-tool="select" class="active" title="Select and move (V)">Select</button>
                     <button type="button" data-tool="place" title="Place the chosen piece (B)">Place</button>
+                    <button type="button" data-tool="sculpt" title="Sculpt terrain blocks: hold the left button to raise, Shift to lower (T)">Sculpt</button>
+                </div>
+                <div id="sculpt-panel" class="sculpt-panel" hidden>
+                    <div class="seg" role="radiogroup" aria-label="Brush">
+                        <button type="button" data-brush="raise" class="active" title="Raise (hold Shift to lower)">Raise</button>
+                        <button type="button" data-brush="lower" title="Lower">Lower</button>
+                        <button type="button" data-brush="smooth" title="Smooth out bumps">Smooth</button>
+                        <button type="button" data-brush="flatten" title="Flatten to the height where you start">Flatten</button>
+                    </div>
+                    <label class="field inline"><span>Brush size (m)</span><input id="brush-radius" type="number" value="5" min="0.5" max="100" step="0.5"></label>
+                    <label class="field inline"><span>Strength</span><input id="brush-strength" type="number" value="0.5" min="0.05" max="1" step="0.05"></label>
+                    <p class="hint">Place a <strong>Terrain</strong> block, then hold the left mouse button on it. <kbd>Shift</kbd> lowers. Right-drag still looks around.</p>
                 </div>
                 <div class="seg gizmo-modes" role="radiogroup" aria-label="Transform">
                     <button type="button" data-gizmo="translate" class="active" title="Move (W)">Move</button>
@@ -92,6 +106,12 @@
                 <h2>Gameplay</h2>
                 <div class="palette" id="palette-objects"></div>
                 <label class="check"><input id="chain-nav" type="checkbox" checked> Link new nav nodes to the selected one</label>
+            </section>
+
+            <section class="group" data-fold="library">
+                <h2>Library</h2>
+                <div id="library-list" class="library-list"></div>
+                <p class="hint" id="library-hint">Select pieces and press <strong>Save to library</strong> (under Arrange) to keep them for any map: a building, an imported model, a prop from an official map.</p>
             </section>
 
             <section class="group grow">

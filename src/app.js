@@ -6,13 +6,16 @@ import { newDocument, normaliseDocument, newId, validate, modeReadiness, COLLISI
 import { buildDropShip } from './model/dropship.js';
 import { compileDocument, generateCameraPaths } from './model/compile.js';
 import { generateNavNodes, navReport } from './model/navgen.js';
-import { buildBlockTriangles, blocksBounds } from './model/geometry.js';
-import { collect, remapIds, translate, rotateY, mirror, insert, replace, removeSelection, centreOf, toClipboardText, fromClipboardText } from './model/edit.js';
+import { buildBlockTriangles, blocksBounds, TERRAIN_GRID, terrainGrid, terrainHeights, resampleHeights } from './model/geometry.js';
+import { collect, remapIds, translate, rotateY, mirror, insert, replace, removeSelection, centreOf, toClipboardText, fromClipboardText, libraryItemFrom, placeLibraryItem, repeatSelection } from './model/edit.js';
 import { writeEvmap, readEvmap } from './evmap/format.js';
 import { evmapToGltfFile } from './evmap/gltf.js';
 import { importEvmap } from './model/importer.js';
-import { registerAsset, getAsset, docAsset, docBounds, modelBounds } from './model/assets.js';
-import { fileKey, putFile, getFile, pruneFiles } from './editor/filestore.js';
+import { registerAsset, getAsset, docAsset, docBounds, modelBounds, modelAsset, docAssetKeys } from './model/assets.js';
+import { loadModelFiles, sceneToPack } from './model/modelimport.js';
+import { packEvmap } from './model/packs.js';
+import { BUILTIN_TEXTURES, builtinTexturePack, imageTexturePack } from './model/textures.js';
+import { fileKey, putFile, getFile, pruneFiles, listLibrary, putLibraryItem, deleteLibraryItem } from './editor/filestore.js';
 
 const STORAGE_KEY = 'evio-map-editor:doc';
 const OLD_STORAGE_KEY = 'evmap-forge:doc';   // the editor's earlier name; migrated on load
@@ -28,6 +31,7 @@ const BLOCK_PIECES = [
     { label: 'Corner', shape: 'wedge-corner', size: { x: 4, y: 2, z: 4 } },
     { label: 'Pillar', shape: 'cylinder', size: { x: 2, y: 4, z: 2 } },
     { label: 'Platform', shape: 'box', size: { x: 6, y: 0.5, z: 6 } },
+    { label: 'Terrain', shape: 'terrain', size: { x: 40, y: 1, z: 40 } },
 ];
 const OBJECT_PIECES = [
     { label: 'Spawn', type: 'playerSpawns', team: 'neutral', color: 'var(--spawn)' },
@@ -56,7 +60,7 @@ const KIND_LABEL = { models: 'Map piece', block: 'Block', playerSpawns: 'Player 
 const KIND_COLOR = { models: '#8fa3b5', playerSpawns: 'var(--spawn)', weaponSpawns: 'var(--weapon)', teleporters: 'var(--teleport)', navNodes: 'var(--nav)', flagStands: '#4f8fff', bombSites: '#ff3b8a', cameraPaths: 'var(--camera)', brCircle: 'var(--teleport)' };
 const LAYER_OPTIONS = [['world', 'Map (always solid)'], ['ship', 'Drop ship (gone once everyone has jumped)'], ['doors', 'Ship doors (solid only before the start)']];
 const SITE_LETTER = (i) => String.fromCharCode(65 + (i % 26));
-const SHAPE_LABEL = { box: 'Box', ramp: 'Ramp', stairs: 'Stairs', cylinder: 'Cylinder', 'wedge-corner': 'Corner wedge' };
+const SHAPE_LABEL = { box: 'Box', ramp: 'Ramp', stairs: 'Stairs', cylinder: 'Cylinder', 'wedge-corner': 'Corner wedge', terrain: 'Terrain' };
 
 // ------------------------------------------------------------------ state
 const state = {
@@ -128,6 +132,7 @@ const viewport = new Viewport($('#viewport'), {
         });
     },
     onPlace(pos) { placePiece(pos); },
+    onSculpt(id, heights) { change((doc) => { const b = doc.blocks.find((x) => x.id === id); if (b) b.heights = heights; }); },
     onTransform(sel, t) {
         change((doc) => {
             if (sel.kind === 'models') {
@@ -315,7 +320,45 @@ function arrangeCard() {
             el('button', { type: 'button', title: 'Copy (Ctrl+C)', onclick: copyFromButton }, 'Copy'),
             el('button', { type: 'button', title: 'Paste (Ctrl+V)', onclick: pasteFromButton }, 'Paste'),
             el('button', { type: 'button', title: 'Hide in the editor (H). Hidden pieces are still exported.', onclick: () => setFlag('hidden', true) }, 'Hide'),
-            el('button', { type: 'button', title: 'Lock: cannot be clicked or box-selected in the view', onclick: () => setFlag('locked', true) }, 'Lock')));
+            el('button', { type: 'button', title: 'Lock: cannot be clicked or box-selected in the view', onclick: () => setFlag('locked', true) }, 'Lock')),
+        repeatFields());
+}
+
+// Repeat: copies of the selection in a row (and rows of them): fences, pillars, crates, seats.
+function selectionSpan() {
+    const groups = collect(state.doc, state.selected.filter((s) => s.kind !== 'brCircle'));
+    let lo = Infinity, hi = -Infinity;
+    for (const b of groups.blocks || []) {
+        const r = Math.max(b.size.x, b.size.z) / 2;
+        lo = Math.min(lo, b.position.x - r); hi = Math.max(hi, b.position.x + r);
+    }
+    for (const m of groups.models || []) {
+        const bb = modelBounds(m, modelAsset(state.doc, m));
+        if (bb && bb.min) { lo = Math.min(lo, bb.min[0]); hi = Math.max(hi, bb.max[0]); }
+    }
+    return Number.isFinite(hi - lo) && hi - lo > 0.1 ? Math.round((hi - lo) * 100) / 100 : 4;
+}
+function repeatFields() {
+    if (!state.repeatOpen) return el('button', { type: 'button', title: 'Make copies in a row or a grid', onclick: () => { state.repeat = { count: 4, step: { x: selectionSpan(), y: 0, z: 0 }, rows: 1, rowStep: { x: 0, y: 0, z: 4 } }; state.repeatOpen = true; renderInspector(); } }, 'Repeat…');
+    const r = state.repeat;
+    const wrap = el('div', { class: 'repeat' },
+        el('strong', {}, 'Repeat'),
+        numberField('Copies in a row (with the original)', r.count, (v) => { r.count = Math.max(1, Math.min(100, Math.round(v))); }, { step: 1, min: 1, max: 100 }),
+        vecField('Each one further by (m)', r.step, (v) => { r.step = v; }),
+        numberField('Rows', r.rows, (v) => { r.rows = Math.max(1, Math.min(100, Math.round(v))); }, { step: 1, min: 1, max: 100 }),
+        vecField('Each row further by (m)', r.rowStep, (v) => { r.rowStep = v; }),
+        el('div', { class: 'row' },
+            el('button', { type: 'button', class: 'primary', onclick: () => {
+                const total = r.count * r.rows - 1;
+                if (total < 1) { toast('Set more than one copy'); return; }
+                let made = [];
+                change((doc) => { made = repeatSelection(doc, state.selected, r); });
+                state.repeatOpen = false;
+                selectMany([...state.selected, ...made]);
+                toast(`Made ${made.length} cop${made.length === 1 ? 'y' : 'ies'}`);
+            } }, 'Make copies'),
+            el('button', { type: 'button', onclick: () => { state.repeatOpen = false; renderInspector(); } }, 'Cancel')));
+    return wrap;
 }
 function renderMultiInspector(rootEl) {
     const items = state.selected.map((s) => ({ s, item: s.kind === 'brCircle' ? state.doc.brCircle : (listFor(s.kind) || []).find((x) => x.id === s.id) })).filter((x) => x.item);
@@ -335,6 +378,7 @@ function renderMultiInspector(rootEl) {
         ], (v) => { if (v) setAll((b) => { b.collision = v; }); }));
     }
     rootEl.append(arrangeCard());
+    rootEl.append(el('button', { type: 'button', class: 'wide', onclick: saveToLibrary, title: 'Keep the selection in the library, to place it in any map' }, 'Save to library'));
     rootEl.append(el('div', { class: 'row' },
         el('button', { type: 'button', onclick: duplicateSelected }, 'Duplicate'),
         el('button', { type: 'button', class: 'danger', onclick: deleteSelected }, `Delete ${items.length}`)));
@@ -349,6 +393,7 @@ function placePiece(pos) {
             const block = { id: newId('blk'), shape: p.shape, position: pos, rotation: { x: 0, y: 0, z: 0 }, size: { ...p.size }, materialId: state.currentMaterial, collision: COLLISION.SOLID, shadows: true };
             if (p.shape === 'stairs') block.steps = 6;
             if (p.shape === 'cylinder') block.segments = 16;
+            if (p.shape === 'terrain') { block.grid = TERRAIN_GRID; block.position = { ...pos, y: pos.y + block.size.y / 2 }; }
             doc.blocks.push(block);
             created = { kind: 'block', id: block.id };
         } else if (p.type === 'playerSpawns') {
@@ -441,7 +486,7 @@ function playMenuLoop() {
 // from the camera. R cycles through the spawns; falling into the kill zone returns to the last one.
 function startWalkTest() {
     const doc = state.doc;
-    if (!doc.blocks.some((b) => b.collision !== 'visual') && !(docAsset(doc) && (doc.models || []).some((m) => m.collide))) { toast('Nothing to walk on yet: add a solid block first'); return; }
+    if (!doc.blocks.some((b) => b.collision !== 'visual') && !(doc.models || []).some((m) => m.collide && modelAsset(doc, m))) { toast('Nothing to walk on yet: add a solid block first'); return; }
     const spawns = doc.playerSpawns.map((s) => ({ position: { ...s.position }, yaw: s.yaw || 0 }));
     let idx = state.selection?.kind === 'playerSpawns' ? doc.playerSpawns.findIndex((s) => s.id === state.selection.id) : -1;
     if (idx < 0 && spawns.length) {
@@ -515,10 +560,14 @@ function setTool(tool, piece = null) {
     document.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
     document.querySelectorAll('.piece').forEach((b) => b.classList.toggle('active', !!piece && b.dataset.key === piece.key));
     viewport.setTool(tool, piece);
-    $('#hud-mode').textContent = tool === 'place' ? `Place · ${piece?.label || ''}` : 'Select';
+    $('#hud-mode').textContent = tool === 'place' ? `Place · ${piece?.label || ''}` : tool === 'sculpt' ? 'Sculpt' : 'Select';
     $('#hud-hint').textContent = tool === 'place'
         ? 'Left-click a surface to place · Esc to stop placing · Right-drag to orbit'
-        : 'Left-click to select · W move · E rotate · R resize · Right-drag to look (hold + WASD to fly) · Double-click to go there · ? for help';
+        : tool === 'sculpt'
+            ? 'Hold the left button on a terrain block to raise · Shift lowers · Esc to stop · Right-drag to look'
+            : 'Left-click to select · W move · E rotate · R resize · Right-drag to look (hold + WASD to fly) · Double-click to go there · ? for help';
+    $('#sculpt-panel').hidden = tool !== 'sculpt';
+    if (tool === 'sculpt' && !state.doc.blocks.some((b) => b.shape === 'terrain')) toast('Place a Terrain block first (Blocks → Terrain), then sculpt it');
 }
 
 // ------------------------------------------------------------------ rendering panels
@@ -724,14 +773,23 @@ function renderInspector() {
             root.append(vecField('Scale', roundVec(item.scale), (v) => editSelected((m) => { m.scale = v; }), 0.1));
         }
         root.append(checkField('Drawn', item.render, (v) => editSelected((m) => { m.render = v; })));
-        root.append(checkField('Players collide with it', item.collide, (v) => editSelected((m) => { m.collide = v; if (v && !((m.collisionLayer ?? 1) & 13)) m.collisionLayer = 1; })));
+        if (item.asset) {
+            // Imported models: collide with the exact shape, with a simple shell (official maps pair
+            // detailed visuals with simple collision), or not at all.
+            const mode = !item.collide ? 'none' : (item.collisionMode || 'full');
+            const opts = [['full', 'Detailed (exact shape)'], ...(item.proxy !== undefined ? [['simple', 'Simple (fast boxes around it)']] : []), ['none', 'None (decoration)']];
+            root.append(selectField('Collision', mode, opts, (v) => editSelected((m) => { m.collide = v !== 'none'; m.collisionMode = v === 'none' ? (m.collisionMode || 'full') : v; })));
+        } else {
+            root.append(checkField('Players collide with it', item.collide, (v) => editSelected((m) => { m.collide = v; if (v && !((m.collisionLayer ?? 1) & 13)) m.collisionLayer = 1; })));
+        }
         if (item.collide) root.append(selectField('Collision layer', layerOf(item.collisionLayer ?? 1), LAYER_OPTIONS, (v) => editSelected((m) => { m.collisionLayer = LAYERS[v]; })));
         if (item.render) root.append(checkField('Casts shadows', item.shadows, (v) => editSelected((m) => { m.shadows = v; })));
-        const asset = docAsset(state.doc);
+        const asset = modelAsset(state.doc, item);
         const mesh = asset && asset.meshes[item.mesh];
         const tris = mesh ? mesh.submeshes.reduce((s, sm) => s + sm.indexBuffer.length / 3, 0) : 0;
-        const twins = (state.doc.models || []).filter((m) => m.mesh === item.mesh).length;
-        root.append(el('p', { class: 'empty' }, `${tris.toLocaleString()} triangles${twins > 1 ? ` · the same shape is used ${twins} times` : ''}${item.collide && !((item.collisionLayer ?? 1) & 9) ? ' · its collision layer only stops bullets and other objects, not players' : ''}. From ${state.doc.base?.file || 'the opened map'}.`));
+        const twins = (state.doc.models || []).filter((m) => m.mesh === item.mesh && (m.asset || null) === (item.asset || null)).length;
+        const from = item.asset ? (item.source || 'an imported model') : (state.doc.base?.file || 'the opened map');
+        root.append(el('p', { class: 'empty' }, `${asset ? tris.toLocaleString() + ' triangles' : 'Not loaded in this browser'}${twins > 1 ? ` · the same shape is used ${twins} times` : ''}${item.collide && !((item.collisionLayer ?? 1) & 9) ? ' · its collision layer only stops bullets and other objects, not players' : ''}. From ${from}.`));
     } else if (kind === 'block') {
         root.append(selectField('Shape', item.shape, Object.entries(SHAPE_LABEL), (v) => editSelected((b) => { b.shape = v; if (v === 'stairs') b.steps ??= 6; if (v === 'cylinder') b.segments ??= 16; })));
         root.append(vecField('Position (centre)', item.position, (v) => editSelected((b) => { b.position = v; })));
@@ -742,6 +800,15 @@ function renderInspector() {
             el('button', { type: 'button', onclick: () => editSelected((b) => { b.rotation = { x: 0, y: 0, z: 0 }; }) }, 'Reset rotation')));
         if (item.shape === 'stairs') root.append(numberField('Steps', item.steps ?? 6, (v) => editSelected((b) => { b.steps = Math.max(1, Math.min(64, Math.round(v))); }), { step: 1, min: 1, max: 64 }));
         if (item.shape === 'cylinder') root.append(numberField('Sides', item.segments ?? 16, (v) => editSelected((b) => { b.segments = Math.max(6, Math.min(48, Math.round(v))); }), { step: 1, min: 6, max: 48 }));
+        if (item.shape === 'terrain') {
+            const n = terrainGrid(item);
+            root.append(selectField('Detail (grid cells a side)', String(n), [16, 24, 32, 48, 64, 96].map((g) => [String(g), `${g} × ${g}${g === n ? '' : ` (${(item.size.x / g).toFixed(1)} m cells)`}`]),
+                (v) => editSelected((b) => { const m = parseInt(v, 10); b.heights = resampleHeights(terrainHeights(b), terrainGrid(b), m); b.grid = m; })));
+            root.append(el('div', { class: 'row' },
+                el('button', { type: 'button', class: 'primary', onclick: () => setTool('sculpt') }, 'Sculpt it'),
+                el('button', { type: 'button', onclick: () => { if (confirm('Flatten the whole terrain?')) editSelected((b) => { delete b.heights; }); } }, 'Flatten all')));
+            root.append(el('p', { class: 'empty' }, 'Hills, valleys and slopes for outdoor maps, like the official maps\' ground. Size changes the area; the slab\'s height (Size y) is how deep it goes below the surface.'));
+        }
         root.append(selectField('Material', item.materialId, state.doc.materials.map((m) => [m.id, m.name]), (v) => { state.currentMaterial = v; editSelected((b) => { b.materialId = v; }); }));
         root.append(selectField('Collision', item.collision || COLLISION.SOLID, [
             [COLLISION.SOLID, 'Solid (visible, collides)'],
@@ -806,6 +873,7 @@ function renderInspector() {
     }
 
     if (kind !== 'brCircle') root.append(arrangeCard());
+    if (kind !== 'brCircle' && kind !== 'cameraPaths') root.append(el('button', { type: 'button', class: 'wide', onclick: saveToLibrary, title: 'Keep it in the library, to place it in any map' }, 'Save to library'));
     root.append(el('div', { class: 'row' },
         kind !== 'brCircle' ? el('button', { type: 'button', onclick: duplicateSelected }, 'Duplicate') : null,
         el('button', { type: 'button', class: 'danger', onclick: deleteSelected }, 'Delete')));
@@ -846,6 +914,7 @@ function renderMaterials() {
                 numberField('Roughness', m.roughness ?? 0.5, (v) => change((doc) => { doc.materials.find((x) => x.id === m.id).roughness = clamp01(v); }), { step: 0.05, min: 0, max: 1 }),
                 numberField('Opacity', m.opacity ?? 1, (v) => change((doc) => { doc.materials.find((x) => x.id === m.id).opacity = clamp01(v); }), { step: 0.05, min: 0, max: 1 })),
             colorField('Glow colour', m.emissive || '#000000', (v) => change((doc) => { doc.materials.find((x) => x.id === m.id).emissive = v; })),
+            textureFields(m),
             el('div', { class: 'row' },
                 el('button', { type: 'button', onclick: () => { state.currentMaterial = m.id; renderMaterials(); toast(`New blocks use ${m.name}`); } }, state.currentMaterial === m.id ? 'In use for new blocks' : 'Use for new blocks'),
                 state.selection?.kind === 'block' ? el('button', { type: 'button', onclick: () => editSelected((b) => { b.materialId = m.id; }) }, 'Apply to selected') : null),
@@ -855,6 +924,42 @@ function renderMaterials() {
     root.append(el('button', { type: 'button', onclick: () => change((doc) => { const id = newId('mat'); doc.materials.push({ id, name: `Material ${doc.materials.length + 1}`, color: '#8899aa', roughness: 0.7 }); state.currentMaterial = id; }) }, 'Add material'));
 }
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+// Texture for a block material: a ready-made one or the user's image, tiled every `tile` metres.
+function textureFields(m) {
+    const value = !m.texture ? '' : (BUILTIN_TEXTURES.find((t) => t.id === m.textureId) ? m.textureId : 'image');
+    const opts = [['', 'None (plain colour)'], ...BUILTIN_TEXTURES.map((t) => [t.id, t.name]), ['image', m.texture && value === 'image' ? `Image: ${m.textureName || 'yours'}` : 'Your image…']];
+    const wrap = el('div', {});
+    wrap.append(selectField('Texture', value, opts, (v) => {
+        if (v === 'image') { pickTextureImage(m.id); return; }
+        if (!v) { change((doc) => { const x = doc.materials.find((y) => y.id === m.id); delete x.texture; delete x.textureId; delete x.textureName; }); return; }
+        setMaterialTexture(m.id, () => builtinTexturePack(v), v);
+    }));
+    if (m.texture) {
+        wrap.append(numberField('Texture size (m per repeat)', m.tile ?? 2, (v) => change((doc) => { doc.materials.find((x) => x.id === m.id).tile = Math.max(0.1, Math.min(100, v)); }), { step: 0.5, min: 0.1 }));
+        if (!getAsset(m.texture)) wrap.append(el('p', { class: 'empty' }, 'This texture is not stored in this browser: pick it again.'));
+    }
+    return wrap;
+}
+async function setMaterialTexture(materialId, make, builtinId = null) {
+    let pack;
+    try { pack = await make(); } catch (e) { toast(`Could not use that texture: ${e.message || e}`); renderMaterials(); return; }
+    const key = await fileKey(pack.bytes);
+    registerAsset(key, pack.asset);
+    await putFile(key, pack.bytes, pack.name);
+    change((doc) => {
+        const x = doc.materials.find((y) => y.id === materialId);
+        if (!x.texture) { x.color = '#ffffff'; x.tile = pack.tile; }   // the colour tints the texture
+        x.texture = key; x.textureName = pack.name;
+        if (builtinId) x.textureId = builtinId; else delete x.textureId;
+    });
+    toast(`Texture ${pack.name}: the colour tints it, Texture size sets how big it repeats`, 5000);
+}
+function pickTextureImage(materialId) {
+    const input = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp' });
+    input.addEventListener('change', () => { const f = input.files[0]; if (f) setMaterialTexture(materialId, () => imageTexturePack(f)); else renderMaterials(); });
+    input.click();
+}
 
 function renderEnvironment() {
     const root = $('#environment');
@@ -946,9 +1051,28 @@ function download(bytes, filename, type) {
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
-function saveProject() {
-    download(JSON.stringify(state.doc, null, 1), `${slug(state.doc.name)}.mapproject.json`, 'application/json');
+async function saveProject() {
+    // Imported models and textures go inside the project file, so it opens anywhere; an opened
+    // official map stays out (open that .evmap again on another computer).
+    const files = {};
+    for (const key of docAssetKeys(state.doc)) {
+        if (key === state.doc.base?.key) continue;
+        const rec = await getFile(key).catch(() => null);
+        if (rec) files[key] = { name: rec.name || '', data: bytesToBase64(rec.bytes) };
+    }
+    const out = Object.keys(files).length ? { ...state.doc, files } : state.doc;
+    download(JSON.stringify(out, null, 1), `${slug(state.doc.name)}.mapproject.json`, 'application/json');
     toast('Project saved');
+}
+function bytesToBase64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+}
+function base64ToBytes(b64) {
+    const s = atob(b64), out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
 }
 // ------------------------------------------------------------------ opening .evmap files
 // Opening an .evmap makes a new map from it: its pieces become editable models, its spawns, weapons,
@@ -957,13 +1081,123 @@ function saveProject() {
 // from (when it is missing, e.g. on another computer) just reattaches it.
 const baseLoads = new Map();
 function ensureBase(doc) {
-    const key = doc.base?.key;
-    if (!key || getAsset(key) || baseLoads.has(key)) return;
+    for (const key of docAssetKeys(doc)) {
+        if (!key || getAsset(key) || baseLoads.has(key)) continue;
+        baseLoads.set(key, getFile(key).then((rec) => {
+            if (!rec) { renderChecklist(); return; }
+            registerAsset(key, readEvmap(rec.bytes.buffer.slice(rec.bytes.byteOffset, rec.bytes.byteOffset + rec.bytes.byteLength)));
+            if (docAssetKeys(state.doc).includes(key)) refresh();
+        }).catch(() => {}));
+    }
+}
+// Files still needed: every stored map or model the map, its undo history (or the library) names.
+function keepStoredFiles(extra = []) {
+    const inUse = new Set(extra);
+    for (const s of [JSON.stringify(state.doc), ...state.undo, ...state.redo]) for (const m of s.matchAll(/sha256:[0-9a-f]{32}/g)) inUse.add(m[0]);
+    for (const k of libraryKeys()) inUse.add(k);
+    pruneFiles([...inUse]);
+}
+function libraryKeys() { return state.libraryKeys || []; }
+
+// ------------------------------------------------------------------ the prop library
+// Props saved from any map (blocks, imported models, pieces of an official map), placed into any
+// other: see libraryItemFrom / placeLibraryItem in src/model/edit.js.
+async function renderLibrary() {
+    const items = await listLibrary();
+    state.libraryKeys = [...new Set(items.flatMap((it) => it.keys || []))];
+    const list = $('#library-list');
+    list.textContent = '';
+    $('#library-hint').hidden = items.length > 0;
+    for (const it of items) {
+        const c = it.counts || {};
+        const parts = [c.models && `${c.models} model${c.models > 1 ? 's' : ''}`, c.blocks && `${c.blocks} block${c.blocks > 1 ? 's' : ''}`,
+            (c.playerSpawns || c.weaponSpawns || c.navNodes || c.teleporters) && 'gameplay'].filter(Boolean).join(' · ');
+        const missing = (it.keys || []).filter((k) => !getAsset(k));
+        list.append(el('div', { class: 'library-item' },
+            el('button', { type: 'button', class: 'library-place', title: `Place “${it.name}” in the middle of the view`, onclick: () => placeFromLibrary(it) },
+                el('span', { class: 'library-name' }, it.name), el('span', { class: 'library-meta' }, parts || 'empty')),
+            el('button', { type: 'button', class: 'icon-btn library-del', title: `Delete “${it.name}” from the library`, 'aria-label': `Delete ${it.name}`, onclick: () => removeFromLibrary(it) }, '×')));
+        if (missing.length) for (const k of missing) ensureAssetLoaded(k);
+    }
+}
+// Load a stored file (an imported model, an opened map) a library prop needs.
+function ensureAssetLoaded(key) {
+    if (getAsset(key) || baseLoads.has(key)) return;
     baseLoads.set(key, getFile(key).then((rec) => {
-        if (!rec) { renderChecklist(); return; }
+        if (!rec) return;
         registerAsset(key, readEvmap(rec.bytes.buffer.slice(rec.bytes.byteOffset, rec.bytes.byteOffset + rec.bytes.byteLength)));
-        if (state.doc.base?.key === key) refresh();
+        refresh();
     }).catch(() => {}));
+}
+async function saveToLibrary() {
+    const sel = state.selected.filter((s) => s.kind !== 'brCircle' && s.kind !== 'cameraPaths');
+    if (!sel.length) { toast('Select what to save first'); return; }
+    const first = findSelected();
+    const suggested = sel.length === 1 && first ? itemName(state.selection.kind, first, 0).replace(/\s+\d+$/, '') : `Prop ${new Date().toLocaleDateString()}`;
+    const name = prompt('Name for this prop in the library:', suggested);
+    if (name === null) return;
+    const item = libraryItemFrom(state.doc, sel, name.trim() || suggested);
+    if (!(await putLibraryItem(item))) { toast('This browser could not save to the library'); return; }
+    await renderLibrary();
+    toast(`Saved “${item.name}” to the library: place it in any map from the Library list`, 5000);
+}
+function placeFromLibrary(item) {
+    for (const k of item.keys || []) ensureAssetLoaded(k);
+    const at = viewport.viewCentrePoint();
+    let sel = [];
+    change((doc) => { sel = placeLibraryItem(doc, item, { x: round(at.x), y: round(at.y), z: round(at.z) }); });
+    selectMany(sel);
+    toast(`Placed “${item.name}”`);
+}
+async function removeFromLibrary(item) {
+    if (!confirm(`Delete “${item.name}” from the library? Maps that already use it keep their copy.`)) return;
+    await deleteLibraryItem(item.id);
+    await renderLibrary();
+    keepStoredFiles();
+}
+
+// ------------------------------------------------------------------ importing 3D models
+// A .glb / .gltf / .obj becomes an asset pack (src/model/modelimport.js) kept in the browser like an
+// opened map, and one piece (more for a very big model) placed at the middle of the view.
+async function importModel(files) {
+    if (!files || !files.length) return;
+    toast('Importing the model…', 30000);
+    let loaded, pack;
+    try {
+        loaded = await loadModelFiles(files);
+        pack = await sceneToPack(loaded.scene, { kind: loaded.kind });
+    } catch (e) {
+        toast(`Could not import the model: ${e.message || e}`, 7000);
+        return;
+    }
+    // Models made in centimetres come in 100x too big.
+    let scale = 1;
+    const biggest = Math.max(pack.size.x, pack.size.y, pack.size.z);
+    if (biggest > 800 && confirm(`This model is ${Math.round(biggest)} m across: it was probably made in centimetres. Scale it down 100x?`)) scale = 0.01;
+    const bytes = writeEvmap(packEvmap(pack));
+    const key = await fileKey(bytes);
+    registerAsset(key, readEvmap(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
+    const kept = await putFile(key, bytes, loaded.name);
+    const at = viewport.viewCentrePoint();
+    const ids = [];
+    change((doc) => {
+        for (const p of pack.pieces) {
+            const simple = p.triangles > 3000 && p.proxy !== undefined;
+            const m = {
+                id: newId('mdl'), name: pack.pieces.length > 1 ? `${loaded.name} ${ids.length + 1}` : loaded.name, source: `${loaded.name} (imported)`,
+                asset: key, mesh: p.mesh, ...(p.proxy !== undefined ? { proxy: p.proxy } : {}), materials: p.materials,
+                position: { x: round(at.x), y: round(at.y), z: round(at.z) }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: scale, y: scale, z: scale },
+                render: true, collide: true, collisionMode: simple ? 'simple' : 'full', shadows: true, collisionLayer: 1,
+            };
+            doc.models.push(m);
+            ids.push(m.id);
+        }
+    });
+    selectMany(ids.map((id) => ({ kind: 'models', id })));
+    viewport.frameSelection();
+    const coll = pack.triangles > 3000 ? 'simple collision (change it under Collision)' : 'collision with its exact shape';
+    toast(`Imported ${loaded.name}: ${pack.triangles.toLocaleString()} triangles, ${pack.textures.length} texture(s), ${coll}.${kept ? '' : ' This browser could not keep a copy: it will be gone after a reload.'}`, 7000);
+    keepStoredFiles([key]);
 }
 // Where the game is played: the spawns' extent plus a margin (official maps carry backdrop scenery
 // hundreds of metres across, which would put the view deep in the fog).
@@ -1000,17 +1234,24 @@ async function openEvmap(file) {
     }
     const kept = await putFile(key, bytes, file.name);
     if (!kept) toast('This browser could not keep a copy of the map file: after a reload, open it again to see its pieces.', 7000);
-    // Keep only files the map, or its undo history, still uses.
-    const inUse = new Set([key]);
-    for (const s of [...state.undo, ...state.redo]) for (const m of s.matchAll(/"key":"(sha256:[0-9a-f]+)"/g)) inUse.add(m[1]);
-    pruneFiles([...inUse]);
+    // Keep only files the map, its undo history or the library still uses.
+    keepStoredFiles([key]);
 }
 function openProject(file) {
     if (/\.evmap$/i.test(file.name)) { openEvmap(file); return; }
     const reader = new FileReader();
     reader.onload = () => {
         try {
-            const doc = normaliseDocument(JSON.parse(reader.result));
+            const raw = JSON.parse(reader.result);
+            const files = raw && raw.files; if (raw) delete raw.files;
+            const doc = normaliseDocument(raw);
+            for (const [key, f] of Object.entries(files || {})) {
+                try {
+                    const bytes = base64ToBytes(f.data);
+                    registerAsset(key, readEvmap(bytes.buffer));
+                    putFile(key, bytes, f.name);
+                } catch { /* a damaged entry: that piece shows as not loaded */ }
+            }
             state.undo.push(JSON.stringify(state.doc));
             state.doc = doc;
             state.selection = null;
@@ -1184,8 +1425,15 @@ function buildPalettes() {
 function bindUi() {
     document.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => {
         if (b.dataset.tool === 'place') setTool('place', state.piece || { kind: 'block', key: 'b:Box', ...BLOCK_PIECES[0] });
+        else if (b.dataset.tool === 'sculpt') setTool('sculpt');
         else setTool('select');
     }));
+    document.querySelectorAll('[data-brush]').forEach((b) => b.addEventListener('click', () => {
+        viewport.sculptBrush.mode = b.dataset.brush;
+        document.querySelectorAll('[data-brush]').forEach((x) => x.classList.toggle('active', x === b));
+    }));
+    $('#brush-radius').addEventListener('change', (e) => { viewport.sculptBrush.radius = Math.max(0.5, Math.min(100, parseFloat(e.target.value) || 5)); });
+    $('#brush-strength').addEventListener('change', (e) => { viewport.sculptBrush.strength = Math.max(0.05, Math.min(1, parseFloat(e.target.value) || 0.5)); });
     document.querySelectorAll('[data-gizmo]').forEach((b) => b.addEventListener('click', () => setGizmo(b.dataset.gizmo)));
     document.querySelectorAll('.tabs [data-tab]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
     $('#grid-size').addEventListener('change', (e) => viewport.setGrid(parseFloat(e.target.value)));
@@ -1196,6 +1444,8 @@ function bindUi() {
         select(null);
     });
     $('#btn-open').addEventListener('click', () => $('#file-input').click());
+    $('#btn-import-model').addEventListener('click', () => $('#model-input').click());
+    $('#model-input').addEventListener('change', (e) => { const f = [...e.target.files]; e.target.value = ''; importModel(f); });
     $('#file-input').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) openProject(f); e.target.value = ''; });
     $('#btn-save').addEventListener('click', saveProject);
     $('#btn-undo').addEventListener('click', undo);
@@ -1243,6 +1493,7 @@ function bindUi() {
         if (typing || mod) return;
         const k = e.key.toLowerCase();
         if (k === 'v') setTool('select');
+        else if (k === 't') setTool('sculpt');
         else if (k === 'b') setTool('place', state.piece || { kind: 'block', key: 'b:Box', ...BLOCK_PIECES[0] });
         else if (k === 'w') setGizmo('translate');
         else if (k === 'e') setGizmo('rotate');
@@ -1332,5 +1583,6 @@ buildPalettes();
 bindUi();
 bindViewTools();
 bindFoldingSections();
+renderLibrary();
 setTool('select');
 refresh();

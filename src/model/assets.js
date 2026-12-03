@@ -9,6 +9,19 @@ const store = new Map();
 export function registerAsset(key, evmap) { store.set(key, evmap); }
 export const getAsset = (key) => store.get(key) || null;
 export const docAsset = (doc) => (doc && doc.base ? getAsset(doc.base.key) : null);
+/** The asset a piece's geometry lives in: its own pack (imported model, library prop) or the map's base. */
+export const assetKeyOf = (doc, model) => model.asset || (doc && doc.base ? doc.base.key : null);
+export const modelAsset = (doc, model) => { const k = assetKeyOf(doc, model); return k ? getAsset(k) : null; };
+/** Every asset key the document needs (base + packs), and whether each is loaded. */
+export function docAssetKeys(doc) {
+    const keys = new Set();
+    if (doc && doc.base) keys.add(doc.base.key);
+    for (const m of (doc && doc.models) || []) if (m.asset) keys.add(m.asset);
+    for (const m of (doc && doc.materials) || []) if (m.texture) keys.add(m.texture);   // textured block materials
+    return [...keys];
+}
+/** The mesh a piece collides with: its simple collision shell when it uses one. */
+export const collisionMeshOf = (model) => (model.collisionMode === 'simple' && model.proxy !== undefined ? model.proxy : model.mesh);
 
 /** Game-space transform of a model, applied to its MIRRORED mesh (x negated). */
 export const modelTransform = (model) => model.matrix || modelAffine(model);
@@ -20,8 +33,8 @@ const det3 = (m) => m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m
  * from the front in game space. Mirroring the mesh reverses its winding, and so does a transform
  * with a negative scale; each reversal is undone.
  */
-export function modelTriangles(model, asset, out = []) {
-    const mesh = asset && asset.meshes[model.mesh];
+export function modelTriangles(model, asset, out = [], meshIndex = model.mesh) {
+    const mesh = asset && asset.meshes[meshIndex];
     if (!mesh) return out;
     const { m, t } = modelTransform(model);
     const v = mesh.vertexBuffer;
@@ -71,8 +84,7 @@ export function docBounds(doc) {
         const { positions } = buildBlockTriangles(b);
         for (let i = 0; i < positions.length; i += 3) grow([positions[i], positions[i + 1], positions[i + 2]]);
     }
-    const asset = docAsset(doc);
-    for (const md of doc.models || []) { const bb = modelBounds(md, asset); if (bb) { grow(bb.min); grow(bb.max); } }
+    for (const md of doc.models || []) { const bb = modelBounds(md, modelAsset(doc, md)); if (bb) { grow(bb.min); grow(bb.max); } }
     return min[0] === Infinity ? null : { min, max };
 }
 
@@ -89,7 +101,9 @@ export function collisionTriangles(doc) {
         const { positions } = buildBlockTriangles(b);
         for (let i = 0; i < positions.length; i++) out.push(positions[i]);
     }
-    const asset = docAsset(doc);
-    if (asset) for (const md of doc.models || []) if (modelCollides(md)) modelTriangles(md, asset, out);
+    for (const md of doc.models || []) {
+        const asset = modelAsset(doc, md);
+        if (asset && modelCollides(md)) modelTriangles(md, asset, out, collisionMeshOf(md));
+    }
     return Float32Array.from(out);
 }

@@ -4,11 +4,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import { buildBlockTriangles } from '../model/geometry.js';
+import { buildBlockTriangles, worldUVs, rotationMatrix, sculptHeights, terrainHeightAt } from '../model/geometry.js';
 import { lightDirection, cameraForward, hexToRgb, shadowSettingsFor } from '../model/compile.js';
 import { COLLISION } from '../model/document.js';
 import { buildWalkWorld, newPlayer, stepPlayer, PLAYER } from '../model/walk.js';
-import { docAsset } from '../model/assets.js';
+import { docAsset, getAsset, assetKeyOf, docAssetKeys } from '../model/assets.js';
 import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
 
 // Opened official maps reach 600k triangles: a bounding-volume tree per mesh keeps clicking and
@@ -87,9 +87,9 @@ export class Viewport {
         this.blockMeshes = new Map();
         this.modelObjects = new Map();   // imported map pieces, by id
         this.showInvisible = true;       // draw invisible walls (translucent) in the editor view
-        this.modelAssetKey = null;       // which opened map the geometry/material caches below belong to
-        this.modelGeometries = new Map();
-        this.modelMaterials = [];
+        // Geometry and material caches per asset (the opened map, and each imported model / library
+        // prop pack): key -> { geometries: Map(meshIndex -> BufferGeometry), materials: [] }.
+        this.assetCaches = new Map();
         this.objectGroups = new Map();
         this.materialCache = new Map();
 
@@ -219,7 +219,8 @@ export class Viewport {
         this.tool = tool;
         this.placing = placing;
         this.ghost.visible = false;
-        if (tool === 'place') this.gizmo.detach();
+        if (this.brushRing) this.brushRing.visible = false;
+        if (tool === 'place' || tool === 'sculpt') this.gizmo.detach();
         else this.attachGizmo();
     }
     setGizmoMode(mode) { this.gizmo.setMode(mode); this.attachGizmo(); }
@@ -243,8 +244,10 @@ export class Viewport {
         // and away-from-sun defines its patched shader reads.
         const m = this.doc.materials.find((x) => x.id === block.materialId) || this.doc.materials[0];
         const inv = (1 - (this.doc.environment.shadowStrength ?? 0.75)).toFixed(4);
-        const key = `${m?.id}|${m?.color}|${m?.opacity ?? 1}|${m?.emissive || ''}|${inv}`;
+        const map = this.blockTexture(m);
+        const key = `${m?.id}|${m?.color}|${m?.opacity ?? 1}|${m?.emissive || ''}|${inv}|${map ? m.texture : ''}`;
         return this.cachedMaterial(key, () => new THREE.MeshToonMaterial({
+            map,
             color: new THREE.Color(m?.color || '#9aa1a8'),
             emissive: new THREE.Color(m?.emissive || '#000000'),
             opacity: m?.opacity ?? 1,
@@ -256,6 +259,28 @@ export class Viewport {
             defines: { TOON: '', SHADOW_INV_STRENGTH: inv, EV_USE_SHADOW_HACK: '' },
         }));
     }
+    // A textured block material's image (a stored one-texture pack), loaded once per texture.
+    blockTexture(m) {
+        if (!m || !m.texture) return null;
+        const asset = getAsset(m.texture);
+        const t = asset && asset.textures && asset.textures[0];
+        if (!t) return null;
+        this.blockTextures = this.blockTextures || new Map();
+        let tex = this.blockTextures.get(m.texture);
+        if (!tex) {
+            const url = URL.createObjectURL(new Blob([t.data], { type: t.format === 1 ? 'image/jpeg' : 'image/png' }));
+            tex = new THREE.TextureLoader().load(url, () => URL.revokeObjectURL(url));
+            tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+            this.blockTextures.set(m.texture, tex);
+        }
+        return tex;
+    }
+    // Metres per texture repeat for a block (0 when its material has no texture).
+    blockTile(block) {
+        if (block.collision === COLLISION.INVISIBLE) return 0;
+        const m = this.doc.materials.find((x) => x.id === block.materialId);
+        return m && this.blockTexture(m) ? (m.tile > 0 ? m.tile : 2) : 0;
+    }
     cachedMaterial(key, make) {
         if (!this.materialCache.has(key)) this.materialCache.set(key, make());
         return this.materialCache.get(key);
@@ -265,11 +290,13 @@ export class Viewport {
         const seen = new Set();
         for (const block of doc.blocks) {
             seen.add(block.id);
-            const sig = JSON.stringify([block.shape, block.size, block.steps, block.segments]);
+            // Textured blocks tile in world space, so their UVs change when they move or turn.
+            const tile = this.blockTile(block);
+            const sig = JSON.stringify([block.shape, block.size, block.steps, block.segments, tile, tile ? [block.position, block.rotation] : 0]);
             let mesh = this.blockMeshes.get(block.id);
             if (!mesh || mesh.userData.sig !== sig) {
                 if (mesh) { this.contentRoot.remove(mesh); mesh.geometry.dispose(); }
-                mesh = new THREE.Mesh(localBlockGeometry(block), this.materialFor(block));
+                mesh = new THREE.Mesh(localBlockGeometry(block, tile), this.materialFor(block));
                 mesh.userData = { sig, kind: 'block', id: block.id };
                 this.contentRoot.add(mesh);
                 this.blockMeshes.set(block.id, mesh);
@@ -293,15 +320,20 @@ export class Viewport {
     // Built the way the game builds them (bundle buildThreeModel / buildEVMaterialEx): the file's
     // meshes with its materials and textures. The meshes are mirrored here once (the game mirrors
     // the whole scene instead), so each piece's transform is an ordinary game-space one.
-    prepareModelAsset(key, asset) {
-        if (this.modelAssetKey === key) return;
-        for (const obj of this.modelObjects.values()) this.contentRoot.remove(obj);
-        this.modelObjects.clear();
-        for (const g of this.modelGeometries.values()) { g.disposeBoundsTree?.(); g.dispose(); }
-        this.modelGeometries.clear();
-        for (const m of this.modelMaterials) { m.map?.dispose(); m.normalMap?.dispose(); m.emissiveMap?.dispose(); m.dispose(); }
-        this.modelAssetKey = key;
-        this.modelMaterials = asset ? this.buildModelMaterials(asset) : [];
+    assetCache(key, asset) {
+        let c = this.assetCaches.get(key);
+        if (c && c.asset === asset) return c;
+        if (c) this.dropAssetCache(key);
+        c = { asset, geometries: new Map(), materials: this.buildModelMaterials(asset) };
+        this.assetCaches.set(key, c);
+        return c;
+    }
+    dropAssetCache(key) {
+        const c = this.assetCaches.get(key);
+        if (!c) return;
+        for (const g of c.geometries.values()) { g.disposeBoundsTree?.(); g.dispose(); }
+        for (const m of c.materials) { m.map?.dispose(); m.normalMap?.dispose(); m.emissiveMap?.dispose(); m.dispose(); }
+        this.assetCaches.delete(key);
     }
     buildModelMaterials(asset) {
         const loader = new THREE.TextureLoader();
@@ -334,8 +366,9 @@ export class Viewport {
             return new THREE.MeshBasicMaterial({ color: c, side: THREE.FrontSide });
         });
     }
-    modelGeometry(asset, index) {
-        let g = this.modelGeometries.get(index);
+    modelGeometry(cache, index) {
+        const asset = cache.asset;
+        let g = cache.geometries.get(index);
         if (g) return g;
         const mesh = asset.meshes[index];
         g = new THREE.BufferGeometry();
@@ -362,26 +395,31 @@ export class Viewport {
         g.computeBoundingSphere();
         g.computeBoundingBox();
         g.computeBoundsTree();
-        this.modelGeometries.set(index, g);
+        cache.geometries.set(index, g);
         return g;
     }
     syncModels(doc) {
-        const asset = docAsset(doc);
-        this.prepareModelAsset(asset ? doc.base.key : null, asset);
+        // Drop caches of assets the map no longer uses (a closed map, a deleted import).
+        const keys = new Set(docAssetKeys(doc));
+        for (const k of [...this.assetCaches.keys()]) if (!keys.has(k) || !getAsset(k)) this.dropAssetCache(k);
         const inv = (1 - (doc.environment.shadowStrength ?? 0.75)).toFixed(4);
-        for (const m of this.modelMaterials) if (m.defines && m.defines.SHADOW_INV_STRENGTH !== inv) { m.defines.SHADOW_INV_STRENGTH = inv; m.needsUpdate = true; }
+        for (const c of this.assetCaches.values()) for (const m of c.materials) if (m.defines && m.defines.SHADOW_INV_STRENGTH !== inv) { m.defines.SHADOW_INV_STRENGTH = inv; m.needsUpdate = true; }
         const seen = new Set();
-        if (asset) for (const md of doc.models || []) {
+        for (const md of doc.models || []) {
+            const key = assetKeyOf(doc, md);
+            const asset = key ? getAsset(key) : null;
+            if (!asset) continue;
+            const cache = this.assetCache(key, asset);
             const mesh0 = asset.meshes[md.mesh];
             if (!mesh0 || !mesh0.vertexBuffer.length) continue;
             seen.add(md.id);
-            const sig = JSON.stringify([md.mesh, md.materials, md.render, !!md.matrix]);
+            const sig = JSON.stringify([key, md.mesh, md.materials, md.render, !!md.matrix]);
             let obj = this.modelObjects.get(md.id);
             if (!obj || obj.userData.sig !== sig) {
                 if (obj) this.contentRoot.remove(obj);
-                const geo = this.modelGeometry(asset, md.mesh);
+                const geo = this.modelGeometry(cache, md.mesh);
                 const mats = md.render
-                    ? mesh0.submeshes.map((_, h) => this.modelMaterials[md.materials[Math.min(h, md.materials.length - 1)] ?? 0] || this.modelMaterials[0])
+                    ? mesh0.submeshes.map((_, h) => cache.materials[md.materials[Math.min(h, md.materials.length - 1)] ?? 0] || cache.materials[0])
                     // Official maps wrap whole areas in invisible collision: drawn fainter than a block's.
                     : this.cachedMaterial('invisible-piece', () => new THREE.MeshBasicMaterial({ color: 0xff5d5d, transparent: true, opacity: 0.07, depthWrite: false }));
                 const mesh = new THREE.Mesh(geo, mats);
@@ -636,7 +674,7 @@ export class Viewport {
             if (moved || this.gizmo.dragging || this.gizmoHovered || this.framing || this.walk) return;
             this.updatePointer(e);
             if (this.tool === 'place') this.placeAtPointer();
-            else this.pickAtPointer(e.shiftKey || e.ctrlKey || e.metaKey);
+            else if (this.tool !== 'sculpt') this.pickAtPointer(e.shiftKey || e.ctrlKey || e.metaKey);
         });
         el.addEventListener('pointermove', (e) => {
             if (this.walk) return;
@@ -648,7 +686,8 @@ export class Viewport {
             if (hit) this.cb.onHover?.(hit.point);
             if (this.tool === 'place') this.updateGhost(hit);
         });
-        el.addEventListener('pointerleave', () => { this.ghost.visible = false; });
+        el.addEventListener('pointerleave', () => { this.ghost.visible = false; if (this.brushRing) this.brushRing.visible = false; });
+        this.bindSculpt();
         el.addEventListener('contextmenu', (e) => e.preventDefault());
 
         // Right-drag orbits around what is under the mouse: move the orbit point to that depth
@@ -687,6 +726,75 @@ export class Viewport {
         });
     }
 
+    // ------------------------------------------------------------------ sculpting terrain
+    // Sculpt tool: hold the left button on a terrain block to raise (Shift: lower), smooth or flatten
+    // it under a round brush. The block reshapes live; letting go commits one undo step.
+    bindSculpt() {
+        const el = this.renderer.domElement;
+        this.sculptBrush = { mode: 'raise', radius: 5, strength: 0.5 };
+        this.brushRing = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 64).rotateX(-Math.PI / 2),
+            new THREE.MeshBasicMaterial({ color: COLORS.select, transparent: true, opacity: 0.85, depthTest: false }));
+        this.brushRing.renderOrder = 10;
+        this.brushRing.visible = false;
+        this.scene.add(this.brushRing);
+        const terrainHit = (only = null) => {
+            const meshes = only ? [only] : [...this.blockMeshes.values()].filter((m) => {
+                const b = this.doc && this.doc.blocks.find((x) => x.id === m.userData.id);
+                return b && b.shape === 'terrain' && m.visible && !b.locked;
+            });
+            const hits = this.raycaster.intersectObjects(meshes, false);
+            return hits[0] || null;
+        };
+        const dab = () => {
+            const s = this.stroke;
+            if (!s || !s.point) return;
+            const local = s.mesh.worldToLocal(s.point.clone());
+            const mode = s.shift && s.mode === 'raise' ? 'lower' : s.mode;
+            s.block.heights = sculptHeights(s.block, local.x, local.z, { ...this.sculptBrush, mode, target: s.target });
+            s.mesh.geometry.dispose();
+            s.mesh.geometry = localBlockGeometry(s.block, this.blockTile(s.block));
+            s.changed = true;
+        };
+        el.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 || this.tool !== 'sculpt' || this.walk) return;
+            this.updatePointer(e);
+            const hit = terrainHit();
+            if (!hit) return;
+            const block = JSON.parse(JSON.stringify(this.doc.blocks.find((x) => x.id === hit.object.userData.id)));
+            const local = hit.object.worldToLocal(hit.point.clone());
+            this.stroke = {
+                id: block.id, block, mesh: hit.object, point: hit.point.clone(), shift: e.shiftKey, mode: this.sculptBrush.mode,
+                target: terrainHeightAt(block, local.x, local.z) - block.size.y / 2,
+            };
+            dab();
+            this.stroke.timer = setInterval(dab, 50);
+            el.setPointerCapture?.(e.pointerId);
+        });
+        el.addEventListener('pointermove', (e) => {
+            if (this.tool !== 'sculpt' || this.walk) return;
+            this.updatePointer(e);
+            const hit = terrainHit(this.stroke ? this.stroke.mesh : null);
+            if (this.stroke && hit) { this.stroke.point = hit.point.clone(); this.stroke.shift = e.shiftKey; }
+            if (hit) {
+                const b = this.doc.blocks.find((x) => x.id === hit.object.userData.id);
+                const s = this.sculptBrush.radius * (b ? 1 : 1);
+                this.brushRing.position.copy(hit.point).add(new THREE.Vector3(0, 0.05, 0));
+                this.brushRing.scale.set(s, 1, s);
+                this.brushRing.visible = true;
+            } else this.brushRing.visible = false;
+        });
+        const end = () => {
+            const s = this.stroke;
+            if (!s) return;
+            clearInterval(s.timer);
+            this.stroke = null;
+            if (s.changed) this.cb.onSculpt?.(s.id, s.block.heights);
+        };
+        el.addEventListener('pointerup', (e) => { if (e.button === 0) end(); });
+        el.addEventListener('pointercancel', end);
+        window.addEventListener('blur', end);
+    }
+
     // ------------------------------------------------------------------ smooth camera moves
     /** Glide the camera and its orbit point to a new pose over ms milliseconds. */
     animateTo(position, target, ms = 380) {
@@ -710,6 +818,14 @@ export class Viewport {
         if (dir.lengthSq() < 1e-6) dir.set(1, 1, 1);
         const dist = Math.min(Math.max(8, dir.length()), 30);
         this.animateTo(point.clone().addScaledVector(dir.normalize(), dist), point);
+    }
+    /** The surface in the middle of the view (where a new piece goes), else the orbit point. */
+    viewCentrePoint() {
+        this.pointer.set(0, 0);
+        this.raycaster.setFromCamera(this.pointer, this.camera);
+        const hit = this.surfaceHit();
+        const p = hit ? hit.point : this.orbit.target;
+        return { x: p.x, y: p.y, z: p.z };
     }
     /** Look at the orbit point from above, the front (-z), the side (+x) or at an angle. */
     setView(name, box) {
@@ -1276,12 +1392,29 @@ const round = (v) => Math.round(v * 1000) / 1000;
 const visibleChain = (o) => { for (let x = o; x; x = x.parent) if (!x.visible) return false; return true; };
 const lerp = (a, b, k) => a + (b - a) * k;
 
-function localBlockGeometry(block) {
-    const local = { ...block, position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 } };
-    const { positions, normals } = buildBlockTriangles(local);
+function localBlockGeometry(block, tile = 0) {
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    if (tile) {
+        // Same UVs as the export (world-space box mapping), on the block's local geometry.
+        const { positions, normals } = buildBlockTriangles(block);
+        const uv = worldUVs(positions, normals, tile);
+        const m = rotationMatrix(block.rotation), t = block.position;
+        const lp = new Float32Array(positions.length), ln = new Float32Array(normals.length);
+        for (let i = 0; i < positions.length; i += 3) {
+            const x = positions[i] - t.x, y = positions[i + 1] - t.y, z = positions[i + 2] - t.z;
+            lp[i] = m[0] * x + m[3] * y + m[6] * z; lp[i + 1] = m[1] * x + m[4] * y + m[7] * z; lp[i + 2] = m[2] * x + m[5] * y + m[8] * z;
+            const a = normals[i], b = normals[i + 1], c = normals[i + 2];
+            ln[i] = m[0] * a + m[3] * b + m[6] * c; ln[i + 1] = m[1] * a + m[4] * b + m[7] * c; ln[i + 2] = m[2] * a + m[5] * b + m[8] * c;
+        }
+        g.setAttribute('position', new THREE.BufferAttribute(lp, 3));
+        g.setAttribute('normal', new THREE.BufferAttribute(ln, 3));
+        g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    } else {
+        const local = { ...block, position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 } };
+        const { positions, normals } = buildBlockTriangles(local);
+        g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        g.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    }
     g.computeBoundingSphere();
     return g;
 }
