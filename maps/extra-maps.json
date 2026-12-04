@@ -3,16 +3,18 @@
   "maps": [
     {
       "nid": 830,
-      "title": "The Field",
+      "title": "The Field 2.0",
       "author": "BalancerK",
-      "evmapUrl": "https://ev.io/sites/default/files/maps/the-field_0.evmap",
-      "thumbUrl": "https://ev.io/sites/default/files/map_thumbs/Screenshot_202.png",
-      "largeImageUrl": "https://ev.io/sites/default/files/map_large_image/Screenshot_201.jpg",
+      "evmapUrl": "https://ev.io/sites/default/files/maps/the-field%20%281%29.evmap",
+      "thumbUrl": "https://ev.io/sites/default/files/map_thumbs/the-field-thumbnail-166x70.png",
+      "largeImageUrl": "https://ev.io/sites/default/files/map_large_image/the-field-large-2000x902.jpg",
       "ambientUrl": "https://ev.io/sites/default/files/ambient_tracks/sergepavkinmusic-field-grass-115973%20%281%29.mp3",
-      "effects": [],
+      "effects": [
+        "Rain"
+      ],
       "approvedForPrivateGames": false,
-      "updated": "2026-11-25T10:52:03+00:00"
+      "updated": "2026-12-04T09:46:00+00:00"
     }
   ],
-  "updated": "2026-11-26T22:23:14.673Z"
+  "updated": "2026-12-04T09:53:18.301Z"
 }
